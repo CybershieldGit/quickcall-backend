@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Features · QwickCall Admin</title>
+<link rel="icon" href="/favicon.svg">
+<style>
+:root{
+  --bg:#f8f7f4;--surface:#fff;--subtle:#f3efe9;--card:#faf8f5;--border:#e5dfd5;--border-strong:#d7cfc2;
+  --text:#1c1815;--text-2:#3d352e;--muted:#665b52;--accent:#2b2118;--accent-hover:#3e3024;--brown:#8c5e3c;
+  --ok:#2f6b3a;--ok-bg:#eaf3ec;--warn:#945f18;--warn-bg:#faf3e6;--bad:#a3352b;--bad-bg:#f9ebe8;
+  --radius:12px;--font:"Plus Jakarta Sans",Inter,system-ui,-apple-system,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#171411;--surface:#201c18;--subtle:#2a251f;--card:#1d1915;--border:#3a332b;--border-strong:#4a4137;
+  --text:#f2ede6;--text-2:#d9d1c6;--muted:#a69a8c;--accent:#efe6da;--accent-hover:#fff;--brown:#c9956b;
+  --ok:#7ccf8c;--ok-bg:#1f3324;--warn:#e0b064;--warn-bg:#3a2d17;--bad:#f08f84;--bad-bg:#3c2220;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 var(--font)}
+.wrap{max-width:1200px;margin:0 auto;padding:28px 16px 64px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:22px}
+h1{font-size:24px;margin:0;letter-spacing:-.01em}h2{font-size:17px;margin:0 0 4px}h3{font-size:14px;margin:18px 0 8px;color:var(--text-2)}
+.sub,.note{color:var(--muted)}.sub{margin:2px 0 0}.note{font-size:13px}
+.layout{display:grid;grid-template-columns:320px 1fr;gap:18px;align-items:start}
+@media (max-width:860px){.layout{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px;margin-bottom:18px}
+input,select,textarea{font:inherit;width:100%;padding:8px 10px;border:1px solid var(--border-strong);border-radius:9px;background:var(--surface);color:var(--text)}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--brown);outline-offset:1px;border-color:var(--brown)}
+button{font:inherit;font-weight:600;font-size:14px;border-radius:9px;padding:8px 14px;cursor:pointer;border:1px solid var(--accent);background:var(--accent);color:var(--surface)}
+button:hover{background:var(--accent-hover)}
+button.ghost{background:transparent;color:var(--text);border-color:var(--border-strong)}button.ghost:hover{background:var(--subtle)}
+button.small{padding:5px 10px;font-size:13px}
+button.danger{background:transparent;color:var(--bad);border-color:var(--bad)}
+.clients{max-height:70vh;overflow:auto;margin-top:10px}
+.client{display:block;width:100%;text-align:left;background:transparent;color:var(--text);border:1px solid transparent;border-radius:10px;padding:10px;margin-bottom:4px;font-weight:500}
+.client:hover{background:var(--subtle)}.client.sel{background:var(--card);border-color:var(--border-strong)}
+.client .t{font-weight:700}.client .m{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--border)}
+.pill.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}.pill.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
+.pill.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}.pill.plan{background:var(--accent);color:var(--surface);border-color:transparent}
+.limits{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.limit{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px}
+.limit label{display:block;font-weight:600;font-size:13px;margin-bottom:6px}
+.limit .use{font-size:12.5px;color:var(--muted);margin-top:6px}
+.feat{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--border)}
+.feat:first-child{border-top:0}.feat .n{font-weight:600}.feat .d{font-size:13px;color:var(--muted)}
+.seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:9px;overflow:hidden;flex-shrink:0}
+.seg button{border:0;border-radius:0;background:transparent;color:var(--text-2);padding:6px 11px;font-size:13px}
+.seg button+button{border-left:1px solid var(--border-strong)}
+.seg button.on{background:var(--accent);color:var(--surface)}
+.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;position:sticky;bottom:0;background:var(--surface);padding-top:12px;margin-top:12px;border-top:1px solid var(--border)}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:9px 8px;border-top:1px solid var(--border);vertical-align:top}
+th{font-size:12.5px;color:var(--muted);font-weight:600;border-top:0}.tablewrap{overflow-x:auto}
+.tabs{display:inline-flex;border:1px solid var(--border-strong);border-radius:10px;overflow:hidden;margin-bottom:18px}
+.tabs button{border:0;border-radius:0;background:transparent;color:var(--text-2);padding:9px 16px}
+.tabs button+button{border-left:1px solid var(--border-strong)}
+.tabs button.on{background:var(--accent);color:var(--surface)}
+.fv-row{display:flex;align-items:center;gap:12px;padding:10px 4px;border-top:1px solid var(--border)}
+.fv-row:first-child{border-top:0}.fv-row .who{flex:1;min-width:0}.fv-row .who .t{font-weight:700}.fv-row .who .m{font-size:12.5px;color:var(--muted)}
+.fv-row input[type=checkbox]{width:18px;height:18px;flex-shrink:0;accent-color:var(--brown)}
+.switch{position:relative;width:44px;height:24px;flex-shrink:0;border-radius:99px;border:0;padding:0;background:var(--border-strong)}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s}
+.switch.on{background:var(--ok)}.switch.on::after{left:23px}
+.switch:hover{background:var(--border-strong)}.switch.on:hover{background:var(--ok)}
+.hidden{display:none!important}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--accent);color:var(--surface);padding:10px 16px;border-radius:10px;font-weight:600;z-index:9}
+.empty{padding:40px 12px;text-align:center;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><h1>Client features &amp; limits</h1><p class="sub">Set each client's plan, approve features and change limits.</p></div>
+    <a href="/" style="text-decoration:none;border:1px solid var(--border-strong);border-radius:9px;padding:8px 14px;color:var(--text);font-weight:600">← Back to admin</a>
+  </header>
+
+  <div id="signin" class="card hidden"><h2>Admin sign-in required</h2><p class="sub">Sign in to the <a href="/">QwickCall dashboard</a> as the platform admin, then reopen this page.</p></div>
+
+  <div id="app" class="hidden">
+    <section class="card" id="reqCard">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <div><h2>Requests waiting for approval</h2><p class="sub">Clients asking for a feature or a higher limit.</p></div>
+        <select id="reqFilter" style="width:auto"><option value="pending">Pending</option><option value="">All</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select>
+      </div>
+      <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Client</th><th>Asked for</th><th>Note</th><th>Sent</th><th></th></tr></thead><tbody id="reqRows"></tbody></table></div>
+    </section>
+
+    <div class="tabs" role="tablist"><button id="tabClient" class="on">By client</button><button id="tabFeature">By feature</button></div>
+
+    <section class="card hidden" id="featureView">
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+        <div style="flex:1;min-width:220px"><h2>Who has this feature</h2><p class="sub" id="fvDesc">Choose a feature to control which clients can use it.</p></div>
+        <select id="fvSelect" style="width:auto;min-width:240px" aria-label="Feature"></select>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0 6px">
+        <input id="fvSearch" placeholder="Search clients…" style="max-width:260px" aria-label="Search clients">
+        <label class="note" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="fvAll" style="width:16px;height:16px">Select all shown</label>
+        <span style="flex:1"></span>
+        <button class="small" data-bulk="true">Give access</button>
+        <button class="danger small" data-bulk="false">Remove access</button>
+        <button class="ghost small" data-bulk="null">Back to plan default</button>
+      </div>
+      <p class="note" id="fvCount"></p>
+      <div id="fvList"></div>
+    </section>
+
+    <div class="layout" id="clientView">
+      <aside class="card">
+        <input id="search" placeholder="Search clients…" aria-label="Search clients">
+        <div class="clients" id="clients"></div>
+      </aside>
+      <main class="card" id="detail"><div class="empty">Choose a client to see and change their plan.</div></main>
+    </div>
+  </div>
+</div>
+<script>
+const KEYS=["qwickcall_token","qwickcall_admin_token"];
+function token(){for(const k of KEYS){try{const v=sessionStorage.getItem(k)||localStorage.getItem(k);if(v)return v}catch(e){}}return null}
+function claims(t){try{return JSON.parse(atob(t.split(".")[1].replace(/-/g,"+").replace(/_/g,"/")))}catch(e){return{}}}
+const T=token(),C=T?claims(T):{};const $=id=>document.getElementById(id);
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function toast(m){const d=document.createElement("div");d.className="toast";d.textContent=m;document.body.appendChild(d);setTimeout(()=>d.remove(),2600)}
+async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{"Content-Type":"application/json",Authorization:`Bearer ${T}`}});
+  let b=null;try{b=await r.json()}catch(e){}if(!r.ok){const d=b&&b.detail;throw new Error(typeof d==="string"?d:(d&&d.message)||`Request failed (${r.status})`)}return b}
+let CAT=null,CLIENTS=[],CUR=null,DRAFT=null;
+function show(v){return v===null||v===undefined?"Unlimited":v}
+
+function renderClients(){
+  const q=$("search").value.toLowerCase();
+  const list=CLIENTS.filter(c=>!q||(c.business_name||"").toLowerCase().includes(q)||c.tenant_id.toLowerCase().includes(q));
+  $("clients").innerHTML=list.map(c=>`<button class="client ${CUR&&CUR.tenant_id===c.tenant_id?"sel":""}" data-tid="${esc(c.tenant_id)}">
+    <div class="t">${esc(c.business_name||c.tenant_id)} ${c.pending_requests?`<span class="pill warn">${c.pending_requests} request${c.pending_requests>1?"s":""}</span>`:""}</div>
+    <div class="m">${esc(c.tenant_id)} · ${esc(c.plan_label)} · ${c.features_on}/${c.features_total} features${c.status!=="active"?" · "+esc(c.status):""}</div></button>`).join("")||'<div class="empty">No clients match.</div>';
+}
+
+function renderDetail(){
+  const e=CUR,plan=CAT.plans[DRAFT.plan];
+  const limits=Object.entries(CAT.limits).map(([k,m])=>{
+    const ov=DRAFT.limits[k],def=plan.limits[k],used=e.usage[k];
+    return `<div class="limit"><label for="lim_${k}">${esc(m.label)}</label>
+      <input id="lim_${k}" data-limit="${k}" type="number" min="0" value="${ov===undefined?"":(ov===null?"":ov)}" placeholder="Plan: ${esc(show(def))}">
+      <div class="use">Used: ${esc(used??"—")} · ${ov===undefined?"plan default":"custom"}${ov===null?" (unlimited)":""}</div>
+      ${ov!==undefined?`<button class="ghost small" data-unset="${k}" style="margin-top:6px">Use plan default</button>`:`<button class="ghost small" data-unlimited="${k}" style="margin-top:6px">Make unlimited</button>`}</div>`}).join("");
+  const feats=Object.entries(CAT.features).map(([k,f])=>{
+    const ov=DRAFT.features[k],def=plan.features[k],eff=ov===undefined?def:ov;
+    return `<div class="feat"><div><div class="n">${esc(f.label)} ${eff?'<span class="pill ok">On</span>':'<span class="pill">Off</span>'}</div><div class="d">${esc(f.desc)}${ov!==undefined?" · custom":""}</div></div>
+      <div class="seg" role="group" aria-label="${esc(f.label)}"><button data-feat="${k}" data-v="default" class="${ov===undefined?"on":""}">Plan (${def?"on":"off"})</button><button data-feat="${k}" data-v="on" class="${ov===true?"on":""}">On</button><button data-feat="${k}" data-v="off" class="${ov===false?"on":""}">Off</button></div></div>`}).join("");
+  $("detail").innerHTML=`<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center">
+      <div><h2>${esc(e.business_name||e.tenant_id)}</h2><p class="sub">${esc(e.tenant_id)}${e.updated_by?` · last changed by ${esc(e.updated_by)}`:""}</p></div><span class="pill plan">${esc(CAT.plans[e.plan].label)}</span></div>
+    ${e.plan==="legacy"?'<p class="note" style="background:var(--warn-bg);color:var(--warn);padding:10px 12px;border-radius:9px">This client is on <strong>Legacy</strong>: everything is allowed with no limits, as before plans existed. Choose a plan to start applying limits.</p>':""}
+    <h3>Plan</h3><select id="planSel">${CAT.assignable_plans.map(p=>`<option value="${p}" ${p===DRAFT.plan?"selected":""}>${esc(CAT.plans[p].label)}</option>`).join("")}</select>
+    <p class="note">Changing the plan keeps any custom limits and switches below.</p>
+    <h3>Limits</h3><p class="note">Leave a box empty to use the plan's value.</p><div class="limits">${limits}</div>
+    <h3>Features</h3><div>${feats}</div>
+    <h3>Internal notes</h3><textarea id="notes" rows="2" placeholder="e.g. Agreed on call 12 Nov: 5 agents for 3 months">${esc(e.notes||"")}</textarea>
+    <div class="bar"><button id="saveBtn">Save changes</button><button class="ghost" id="resetBtn">Reset to plan defaults</button><span class="note" id="saveMsg"></span></div>`;
+}
+
+async function openClient(tid){
+  const e=await api(`/api/v1/admin/entitlements/${encodeURIComponent(tid)}`);
+  const c=CLIENTS.find(x=>x.tenant_id===tid)||{};
+  CUR={...e,business_name:c.business_name};DRAFT={plan:e.plan,limits:{...e.overrides.limits},features:{...e.overrides.features}};
+  renderClients();renderDetail();
+}
+function readLimitInputs(){document.querySelectorAll("[data-limit]").forEach(inp=>{const k=inp.dataset.limit;
+  if(inp.value===""){if(DRAFT.limits[k]!==null)delete DRAFT.limits[k];return}  // empty = plan default (unless set to unlimited)
+  DRAFT.limits[k]=Math.max(0,parseInt(inp.value,10))})}
+
+async function save(reset){
+  if(!reset)readLimitInputs();
+  const body=reset?{plan:DRAFT.plan,limits:{},features:{},notes:$("notes").value}:{plan:DRAFT.plan,limits:DRAFT.limits,features:DRAFT.features,notes:$("notes").value};
+  try{const e=await api(`/api/v1/admin/entitlements/${encodeURIComponent(CUR.tenant_id)}`,{method:"PUT",body:JSON.stringify(body)});
+    toast("Saved");await loadClients();CUR={...e,business_name:CUR.business_name};DRAFT={plan:e.plan,limits:{...e.overrides.limits},features:{...e.overrides.features}};renderClients();renderDetail()}
+  catch(err){$("saveMsg").textContent=err.message}
+}
+
+async function loadClients(){CLIENTS=(await api("/api/v1/admin/entitlements")).clients}
+async function loadRequests(){
+  const st=$("reqFilter").value;const r=await api(`/api/v1/admin/feature-requests${st?`?status=${st}`:"?status="}`);
+  const cls={approved:"ok",pending:"warn",rejected:"bad"};
+  $("reqRows").innerHTML=r.requests.length?r.requests.map(q=>`<tr><td><strong>${esc(q.business_name||q.tenant_id)}</strong><div class="note">${esc(q.tenant_id)}</div></td>
+    <td>${esc(q.label)}${q.requested_value?` → <strong>${esc(q.requested_value)}</strong>`:""}</td><td class="note">${esc(q.note||"")}</td><td class="note">${esc((q.created_at||"").slice(0,10))}</td>
+    <td>${q.status==="pending"?`<div style="display:flex;gap:6px;flex-wrap:wrap"><button class="small" data-approve="${q.request_id}" data-islimit="${CAT.limits[q.feature]?1:""}" data-val="${esc(q.requested_value||"")}">Approve</button><button class="danger small" data-reject="${q.request_id}">Reject</button></div>`:`<span class="pill ${cls[q.status]}">${esc(q.status)}</span>`}</td></tr>`).join("")
+    :`<tr><td colspan="5" class="note">${st==="pending"?"No requests waiting.":"No requests."}</td></tr>`;
+}
+
+document.addEventListener("click",async ev=>{
+  const b=ev.target.closest("button");if(!b)return;
+  if(b.dataset.tid){openClient(b.dataset.tid).catch(e=>toast(e.message));return}
+  if(b.dataset.feat){const k=b.dataset.feat,v=b.dataset.v;readLimitInputs();if(v==="default")delete DRAFT.features[k];else DRAFT.features[k]=v==="on";renderDetail();return}
+  if(b.dataset.unset){readLimitInputs();delete DRAFT.limits[b.dataset.unset];renderDetail();return}
+  if(b.dataset.unlimited){readLimitInputs();DRAFT.limits[b.dataset.unlimited]=null;renderDetail();return}
+  if(b.id==="saveBtn"){save(false);return}
+  if(b.id==="resetBtn"){if(confirm("Remove all custom limits and switches for this client?"))save(true);return}
+  if(b.dataset.approve){let value=null;if(b.dataset.islimit){value=prompt("New limit to grant:",b.dataset.val||"");if(value===null)return}
+    try{await api(`/api/v1/admin/feature-requests/${b.dataset.approve}/approve`,{method:"POST",body:JSON.stringify({value})});toast("Approved");await Promise.all([loadRequests(),loadClients()]);renderClients();if(CUR)openClient(CUR.tenant_id)}catch(e){toast(e.message)}return}
+  if(b.dataset.reject){if(!confirm("Reject this request?"))return;try{await api(`/api/v1/admin/feature-requests/${b.dataset.reject}/reject`,{method:"POST"});toast("Rejected");await Promise.all([loadRequests(),loadClients()]);renderClients()}catch(e){toast(e.message)}}
+});
+document.addEventListener("change",ev=>{if(ev.target.id==="planSel"){readLimitInputs();DRAFT.plan=ev.target.value;renderDetail()}if(ev.target.id==="reqFilter")loadRequests()});
+$("search").addEventListener("input",renderClients);
+let FV={feature:null,clients:[]};
+function fvShown(){const q=$("fvSearch").value.toLowerCase();return FV.clients.filter(c=>!q||(c.business_name||"").toLowerCase().includes(q)||c.tenant_id.toLowerCase().includes(q))}
+function renderFV(){
+  const shown=fvShown(),on=FV.clients.filter(c=>c.enabled).length;
+  $("fvCount").textContent=`${on} of ${FV.clients.length} clients have access.`;
+  $("fvList").innerHTML=shown.map(c=>`<div class="fv-row"><input type="checkbox" data-fvsel="${esc(c.tenant_id)}" aria-label="Select ${esc(c.business_name||c.tenant_id)}">
+    <div class="who"><div class="t">${esc(c.business_name||c.tenant_id)}</div><div class="m">${esc(c.tenant_id)} · ${esc(c.plan_label)} · ${c.source==="custom"?"custom setting":"from plan"}</div></div>
+    <span class="pill ${c.enabled?"ok":""}">${c.enabled?"On":"Off"}</span>
+    <button class="switch ${c.enabled?"on":""}" role="switch" aria-checked="${c.enabled}" aria-label="Access for ${esc(c.business_name||c.tenant_id)}" data-fvtoggle="${esc(c.tenant_id)}"></button></div>`).join("")||'<div class="empty">No clients match.</div>';
+  $("fvAll").checked=false;
+}
+async function loadFV(){
+  if(!FV.feature)return;const r=await api(`/api/v1/admin/entitlements/feature/${FV.feature}`);
+  FV.clients=r.clients;$("fvDesc").textContent=r.desc;renderFV();
+}
+async function setFeature(ids,value){
+  if(!ids.length){toast("Select at least one client");return}
+  await api(`/api/v1/admin/entitlements/feature/${FV.feature}`,{method:"POST",body:JSON.stringify({tenant_ids:ids,value})});
+  toast(value===null?"Back to plan default":value?"Access given":"Access removed");await Promise.all([loadFV(),loadClients()]);renderClients();
+}
+function showTab(feature){$("tabFeature").classList.toggle("on",feature);$("tabClient").classList.toggle("on",!feature);
+  $("featureView").classList.toggle("hidden",!feature);$("clientView").classList.toggle("hidden",feature);if(feature&&!FV.clients.length)loadFV().catch(e=>toast(e.message))}
+$("tabClient").onclick=()=>showTab(false);$("tabFeature").onclick=()=>showTab(true);
+$("fvSearch").addEventListener("input",renderFV);
+$("fvSelect").addEventListener("change",e=>{FV.feature=e.target.value;loadFV().catch(er=>toast(er.message))});
+$("fvAll").addEventListener("change",e=>document.querySelectorAll("[data-fvsel]").forEach(cb=>cb.checked=e.target.checked));
+document.addEventListener("click",async ev=>{const b=ev.target.closest("button");if(!b)return;
+  try{
+    if(b.dataset.fvtoggle){const c=FV.clients.find(x=>x.tenant_id===b.dataset.fvtoggle);await setFeature([c.tenant_id],!c.enabled)}
+    if(b.dataset.bulk){const ids=[...document.querySelectorAll("[data-fvsel]:checked")].map(cb=>cb.dataset.fvsel);
+      const v=b.dataset.bulk==="null"?null:b.dataset.bulk==="true";
+      if(ids.length&&!confirm(`${v===null?"Reset":v?"Give access for":"Remove access for"} ${ids.length} client(s)?`))return;await setFeature(ids,v)}
+  }catch(e){toast(e.message)}});
+
+(async()=>{
+  if(!T||!["superadmin","admin"].includes(C.role)){$("signin").classList.remove("hidden");return}
+  try{CAT=await api("/api/v1/admin/entitlements/catalog");
+    $("fvSelect").innerHTML=Object.entries(CAT.features).map(([k,f])=>`<option value="${k}">${esc(f.label)}</option>`).join("");FV.feature=Object.keys(CAT.features)[0];await Promise.all([loadClients(),loadRequests()]);renderClients();$("app").classList.remove("hidden")}
+  catch(e){$("signin").classList.remove("hidden");$("signin").querySelector("p").textContent=e.message}
+})();
+</script>
+</body>
+</html>

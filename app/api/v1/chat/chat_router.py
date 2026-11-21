@@ -50,7 +50,7 @@ router = APIRouter(prefix="/api/v1/chat", tags=["Chat Agent"])
 # Request & Response Models
 # -----------------------------------------------------------------------------
 class ChatMessageRequest(BaseModel):
-    tenant_id: str = "idigitalstudies"
+    tenant_id: str = "cloudintellect"
     agent_id: Optional[str] = None
     phone_number: Optional[str] = None
     session_id: Optional[str] = None
@@ -64,7 +64,7 @@ class ChatMessageRequest(BaseModel):
 
 
 class ChatStartRequest(BaseModel):
-    tenant_id: str = "idigitalstudies"
+    tenant_id: str = "cloudintellect"
     agent_id: Optional[str] = None
     phone_number: Optional[str] = None
     language: Optional[str] = "hi-IN"
@@ -77,7 +77,7 @@ class ChatClearRequest(BaseModel):
 
 
 class BrochureDispatchRequest(BaseModel):
-    tenant_id: str = "idigitalstudies"
+    tenant_id: str = "cloudintellect"
     session_id: Optional[str] = None
     channel: str = "whatsapp"  # "whatsapp" or "email"
     destination: str  # 10-digit phone number or email address
@@ -94,8 +94,8 @@ def _get_business_info(tenant_id: str, config: Optional[Dict] = None) -> tuple:
     tid = normalize_tenant_id(tenant_id)
 
     if not b_name:
-        if tid == "idigitalstudies" or "digital" in tid:
-            b_name = "iDigitalStudies"
+        if tid == "cloudintellect" or tid == "idigitalstudies" or "digital" in tid:
+            b_name = cfg.get("business_name") or "Cloud Intellect"
         elif tid == "phonotel" or "phono" in tid:
             b_name = "Phono Tel"
         else:
@@ -116,7 +116,7 @@ def _get_business_info(tenant_id: str, config: Optional[Dict] = None) -> tuple:
         elif "phono" in tid:
             advisor = "Rohan"
         else:
-            advisor = "Aanya"
+            advisor = cfg.get("business_rules", {}).get("agent_name") or "Riya"
 
     return b_name, advisor
 
@@ -159,12 +159,14 @@ def _get_or_create_chat_session(
         # If agent_id not explicitly provided, try to find the tenant's active assigned agent
         if not agent_id:
             try:
+                from app.db.session import sync_engine
+                from sqlalchemy import text
                 with sync_engine.connect() as conn:
                     row = conn.execute(
                         text("""
-                            SELECT assigned_agent_id FROM tenant_phone_numbers 
-                            WHERE (tenant_id = :tid OR tenant_id = :canon) AND assigned_agent_id IS NOT NULL 
-                            ORDER BY id ASC LIMIT 1
+                            SELECT assigned_agent_id FROM tenant_phone_numbers
+                            WHERE (tenant_id = :tid OR tenant_id = :canon) AND assigned_agent_id IS NOT NULL
+                            ORDER BY number ASC LIMIT 1
                         """),
                         {"tid": tenant_id, "canon": tenant_canonical_alias(tenant_id)}
                     ).fetchone()
@@ -230,6 +232,8 @@ async def start_chat(req: ChatStartRequest, request: Request):
     Initializes a new chat session for a tenant and returns the initial welcome greeting.
     """
     rate_limit_request(request, "chat_start", limit=20, window_seconds=600)
+    from app.services.tenant.entitlements import require_feature
+    await asyncio.to_thread(require_feature, normalize_tenant_id(req.tenant_id), "chat_widget")
     try:
         tenant_id = normalize_tenant_id(req.tenant_id)
         config = load_tenant_config(tenant_id, agent_id=req.agent_id) or {}
@@ -282,6 +286,8 @@ async def send_chat_message(req: ChatMessageRequest, request: Request = None):
     t0 = time.time()
     if request is not None:
         rate_limit_request(request, "chat_message", limit=40, window_seconds=300)
+    from app.services.tenant.entitlements import require_feature
+    await asyncio.to_thread(require_feature, normalize_tenant_id(req.tenant_id), "chat_widget")
     try:
         tenant_id = normalize_tenant_id(req.tenant_id)
         raw_msg = req.message or req.query or req.text or req.user_speech or ""
@@ -439,6 +445,8 @@ async def stream_chat_message(req: ChatMessageRequest, request: Request):
     Yields sentence chunks in real-time as they are synthesized by the LLM.
     """
     rate_limit_request(request, "chat_message", limit=40, window_seconds=300)
+    from app.services.tenant.entitlements import require_feature
+    await asyncio.to_thread(require_feature, normalize_tenant_id(req.tenant_id), "chat_widget")
     tenant_id = normalize_tenant_id(req.tenant_id)
     raw_msg = req.message or req.query or req.text or req.user_speech or ""
     clean_msg = raw_msg.strip()[:_MAX_CHAT_MESSAGE]
@@ -609,7 +617,7 @@ async def clear_chat_history(session_id: Optional[str] = None, req: Optional[Cha
 
     sess = get_session(sid)
     if sess:
-        tenant_id = sess.get("tenant_id", "idigitalstudies")
+        tenant_id = sess.get("tenant_id", "cloudintellect")
         cfg = sess.get("config") or load_tenant_config(tenant_id) or {}
         greeting = _get_greeting(tenant_id, cfg, sess.get("language", "hi-IN"))
         sess["history"] = [{"role": "assistant", "content": greeting}]
@@ -711,14 +719,14 @@ async def send_brochure_api(
 
 
 @router.get("/brochure-info")
-async def get_brochure_info(tenant_id: str = "idigitalstudies"):
+async def get_brochure_info(tenant_id: str = "cloudintellect"):
     """
     Returns brochure metadata and download link for widgets and frontend embeds.
     """
     tid = normalize_tenant_id(tenant_id)
     cfg = load_tenant_config(tid) or {}
     rules = cfg.get("business_rules", {})
-    b_name = cfg.get("business_name") or ("iDigitalStudies" if "digital" in tid else "Customer Support")
+    b_name = cfg.get("business_name") or "Cloud Intellect"
     brochure_url = get_tenant_brochure_url(tid)
     brochure_title = rules.get("brochure_title") or f"{b_name} Official Information & Brochure"
 

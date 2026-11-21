@@ -28,7 +28,9 @@ async def _background_keepalive():
     while True:
         await asyncio.sleep(15.0)
         try:
-            await asyncio.gather(keepalive_ping_stt(), keepalive_ping_sip_stt(), keepalive_ping_tts(), return_exceptions=True)
+            from app.services.ai.stt_engine import warmup_stt_connections
+            await asyncio.gather(keepalive_ping_stt(), keepalive_ping_sip_stt(), keepalive_ping_tts(),
+                                 warmup_stt_connections(), return_exceptions=True)
         except Exception as e:
             logger.debug(f"Keepalive ping exception: {e}")
 
@@ -91,6 +93,16 @@ async def lifespan(app: FastAPI):
             print(f"⚠️ Redis Semantic Cache startup warning: {e}")
 
     # Launch continuous heartbeat task
+    # CRM integration: queue table + dial worker (places CRM-requested calls over RP Digital)
+    try:
+        from app.services.integrations import crm as crm_service
+        await asyncio.to_thread(crm_service.ensure_table)
+        from app.services.tenant.entitlements import ensure_tables as ensure_entitlement_tables
+        await asyncio.to_thread(ensure_entitlement_tables)
+        crm_service.start_worker()
+    except Exception as e:
+        print(f"⚠️ CRM call worker startup warning: {e}")
+
     keepalive_task = None
     try:
         keepalive_task = asyncio.create_task(_background_keepalive())
@@ -107,6 +119,8 @@ async def lifespan(app: FastAPI):
         tts_voice = f"{settings.EDGE_TTS_VOICE_EN} / {settings.EDGE_TTS_VOICE_HI}"
     elif settings.TTS_ENGINE.lower() == "sarvam":
         tts_voice = f"{settings.SARVAM_SPEAKER} ({settings.SARVAM_MODEL})"
+    elif settings.TTS_ENGINE.lower() == "elevenlabs":
+        tts_voice = f"Alice ({settings.ELEVENLABS_VOICE_ID}, {settings.ELEVENLABS_MODEL_ID})"
     else:
         tts_voice = getattr(settings, 'DEEPGRAM_VOICE_MODEL', 'aura-asteria-en')
     print(f"✅ TTS Engine active: {settings.TTS_ENGINE} ({tts_voice})")
@@ -117,6 +131,16 @@ async def lifespan(app: FastAPI):
     # Shutdown logic
     if keepalive_task:
         keepalive_task.cancel()
+    try:
+        from app.services.integrations import crm as crm_service
+        crm_service.stop_worker()
+    except Exception:
+        pass
+    try:
+        from app.services.ai.tts_engine import SARVAM_SOCKET_POOL
+        await SARVAM_SOCKET_POOL.close_all()
+    except Exception:
+        pass
     try:
         await stop_all_sip_clients()
         print("🛑 All Asterisk SIP WebRTC Clients un-registered and stopped.")
@@ -289,6 +313,15 @@ if os.path.isdir(_static_dir):
     _assets_dir = os.path.join(_static_dir, "assets")
     if os.path.isdir(_assets_dir):
         app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+    # Standalone pages (served before the SPA catch-all): client integrations & plan, admin features & limits
+    @app.get("/portal/integrations", include_in_schema=False)
+    async def integrations_page():
+        return FileResponse(os.path.join(_static_dir, "integrations.html"))
+
+    @app.get("/admin/features", include_in_schema=False)
+    async def admin_features_page():
+        return FileResponse(os.path.join(_static_dir, "admin-features.html"))
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_fallback(full_path: str):

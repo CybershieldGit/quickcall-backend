@@ -66,8 +66,8 @@ IDS_RAM_KNOWLEDGE = {
         "en": "I am Aanya, an admissions counselor at iDigital Studies! How can I help you explore our digital marketing courses today?"
     },
     "escalation": {
-        "hi": "Ji bilkul, main aapko turant hamare senior admissions counselor se connect kar rahi hoon. Kripya line par bane rahiye.",
-        "en": "Certainly, I am connecting you directly to our senior admissions counselor. Please hold the line for just a moment."
+        "hi": "Bilkul, main aapko abhi hamare senior admissions counselor se connect kar rahi hoon. Bas ek moment line par rahiye.",
+        "en": "Of course, let me get you over to our senior admissions counselor. Just stay on the line for a moment."
     },
     "fees": {
         "hi": "Hamare digital marketing courses ki fees bahut hi affordable hai aur isme aasan monthly EMI options bhi available hain. Kya aap EMI details janna chahte hain?",
@@ -126,7 +126,7 @@ PHONOTEL_RAM_KNOWLEDGE = {
         "en": "I am Rohan, Senior Solutions Advisor for Phono Tel! How can I assist your business with our cloud telephony solutions today?"
     },
     "escalation": {
-        "hi": "Ji bilkul, main aapko hamare Solutions Manager se connect kar raha hoon, kripya hold kijiye.",
+        "hi": "Bilkul, main aapko hamare Solutions Manager se connect kar raha hoon, bas ek moment hold kijiye.",
         "en": "Certainly, let me connect you directly with our Solutions Manager. Please hold the line."
     },
     "default": {
@@ -149,7 +149,7 @@ def get_ram_fallback_response(session: Dict, user_query: str) -> str:
     Returns crisp, single/double spoken sentence suitable for TTS playback.
     """
     clean_q = (user_query or "").strip().lower()
-    target_lang = session.get("language", "hi-IN")
+    target_lang = session.get("language", "en-IN")
     lang_key = _detect_lang_key(target_lang)
     tenant_id = session.get("tenant_id", "idigitalstudies")
 
@@ -159,6 +159,11 @@ def get_ram_fallback_response(session: Dict, user_query: str) -> str:
         tenant_kb = PHONOTEL_RAM_KNOWLEDGE
     elif canon_tid in ("idigitalstudies", "cl_idigitalstudie_82d5", "ids"):
         tenant_kb = IDS_RAM_KNOWLEDGE
+    elif isinstance((session.get("config", {}).get("business_rules") or {}).get("ram_kb"), dict) \
+            and (session["config"]["business_rules"]["ram_kb"].get("default") or {}).get("en"):
+        # Tenant-supplied verified answers (configured in tenant_config.business_rules.ram_kb)
+        tenant_kb = dict(session["config"]["business_rules"]["ram_kb"])
+        tenant_kb["default"].setdefault("hi", tenant_kb["default"]["en"])
     else:
         # Dynamic generic tenant fallback: strictly isolates context and NEVER leaks another company
         cfg = session.get("config", {})
@@ -166,16 +171,16 @@ def get_ram_fallback_response(session: Dict, user_query: str) -> str:
         adv_name = cfg.get("advisor_name") or cfg.get("agent_name") or "customer care"
         tenant_kb = {
             "identity": {
-                "hi": f"Main {adv_name} hoon, {b_name} se customer advisor! Main aapki kya sahayata kar sakti hoon?",
+                "hi": f"Main {adv_name} hoon, {b_name} se. Bataiye, kya help kar sakti hoon?",
                 "en": f"I am {adv_name}, customer advisor for {b_name}! How can I help you today?"
             },
             "escalation": {
-                "hi": f"Ji bilkul, main aapko turant {b_name} ke senior executive se connect kar rahi hoon. Kripya line par bane rahiye.",
+                "hi": f"Bilkul, main aapko abhi {b_name} ke senior executive se connect kar rahi hoon. Bas ek moment line par rahiye.",
                 "en": f"Certainly, let me connect you directly with a senior executive from {b_name}. Please hold the line."
             },
             "greeting": {
                 "hi": f"Namaste! {b_name} mein aapka swagat hai. Aaj main aapki kya madad kar sakti hoon?",
-                "en": f"Hello! Welcome to {b_name}. How can I assist you today?"
+                "en": f"Hi, thanks for calling {b_name}! How can I help you today?"
             },
             "farewell": {
                 "hi": f"{b_name} se connect karne ke liye shukriya! Aapka din shubh ho, namaste.",
@@ -216,53 +221,25 @@ def get_ram_fallback_response(session: Dict, user_query: str) -> str:
         if resp:
             return resp
 
-    # 5. Core admissions intents (for iDigital Studies)
-    if _FEE_PATTERNS.search(clean_q):
-        return tenant_kb.get("fees", {}).get(lang_key, tenant_kb["default"][lang_key])
+    # 5. Topic answers. Several topics in one question ("fees and placement?") get each answer, so the caller
+    # isn't left with half a reply; the topics are spoken in the order asked.
+    topic_patterns = [
+        ("fees", _FEE_PATTERNS), ("placement", _PLACEMENT_PATTERNS), ("timing", _TIMING_PATTERNS),
+        ("tools", _TOOLS_PATTERNS), ("syllabus", _SYLLABUS_PATTERNS), ("location", _LOCATION_PATTERNS),
+        ("eligibility", _ELIGIBILITY_PATTERNS), ("certificate", _CERTIFICATE_PATTERNS),
+    ]
+    hits = []
+    for key, pat in topic_patterns:
+        m = pat.search(clean_q)
+        if m and tenant_kb.get(key, {}).get(lang_key):
+            hits.append((m.start(), key))
+    if hits:
+        hits.sort()
+        answers = [tenant_kb[key][lang_key] for _, key in hits[:2]]
+        return " ".join(answers)
 
-    if _PLACEMENT_PATTERNS.search(clean_q):
-        return tenant_kb.get("placement", {}).get(lang_key, tenant_kb["default"][lang_key])
-
-    if _TIMING_PATTERNS.search(clean_q):
-        return tenant_kb.get("timing", {}).get(lang_key, tenant_kb["default"][lang_key])
-
-    if _TOOLS_PATTERNS.search(clean_q):
-        return tenant_kb.get("tools", {}).get(lang_key, tenant_kb["default"][lang_key])
-
-    if _SYLLABUS_PATTERNS.search(clean_q):
-        return tenant_kb.get("syllabus", {}).get(lang_key, tenant_kb["default"][lang_key])
-
-    if _LOCATION_PATTERNS.search(clean_q):
-        return tenant_kb.get("location", {}).get(lang_key, tenant_kb["default"][lang_key])
-
-    if _ELIGIBILITY_PATTERNS.search(clean_q):
-        return tenant_kb.get("eligibility", {}).get(lang_key, tenant_kb["default"][lang_key])
-
-    if _CERTIFICATE_PATTERNS.search(clean_q):
-        return tenant_kb.get("certificate", {}).get(lang_key, tenant_kb["default"][lang_key])
-
-    # 6. In-memory check against loaded RAG knowledge chunks if available
-    try:
-        from app.core.rag_engine import _TENANT_CHUNKS_CACHE
-        chunks = _TENANT_CHUNKS_CACHE.get(tenant_id, [])
-        if chunks:
-            q_words = set(re.findall(r"\b\w{4,}\b", clean_q))
-            best_chunk_text = ""
-            best_score = 0
-            for chunk in chunks[:15]:
-                ctext = chunk.get("chunk_text", "")
-                c_words = set(re.findall(r"\b\w{4,}\b", ctext.lower()))
-                overlap = len(q_words & c_words)
-                if overlap > best_score:
-                    best_score = overlap
-                    best_chunk_text = ctext
-            if best_score >= 2 and best_chunk_text:
-                # Extract first concise sentence
-                first_sent = re.split(r"(?<=[.!?])\s+", best_chunk_text.strip())[0]
-                if 20 <= len(first_sent) <= 180:
-                    return first_sent.replace("*", "").replace('"', '').strip()
-    except Exception:
-        pass
+    # 6. No confident match: hand off honestly instead of guessing. (This used to read out the first sentence of
+    # the most word-overlapping knowledge chunk, which was usually unrelated to what the caller asked.)
 
     # 7. Default fallback response from RAM
     return tenant_kb.get("default", {}).get(lang_key, "We are here to assist you with our programs. How can I help you today?")
@@ -274,8 +251,9 @@ async def ram_fallback_stream(session: Dict, user_query: str) -> AsyncGenerator[
     Guaranteed zero-failure streaming for the voice pipeline.
     """
     response_text = get_ram_fallback_response(session, user_query)
-    sentence_split_pattern = re.compile(r'(?<!\d)[.!?\n]+(?!\d)(?:\s+|(?=[A-Z])|$)')
-    sentences = sentence_split_pattern.split(response_text)
+    # Keep the sentence punctuation: re.split() used to drop it, so TTS ran sentences together with no
+    # pauses or question intonation ("...so far The highest package...").
+    sentences = re.findall(r'.+?(?:(?<!\d)[.!?]+(?=\s|$)|$)', response_text.strip(), flags=re.DOTALL)
     for s in sentences:
         s_clean = s.strip()
         if s_clean:

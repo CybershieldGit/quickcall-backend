@@ -57,7 +57,43 @@ def test_multi_tenant_isolation_prompts():
     print("✅ Multi-tenant isolation prompt tests passed!")
 
 
+def test_farewell_and_clarification_intent():
+    from app.services.voice_agent.intent_detector import is_farewell_utterance
+    from app.services.voice_agent.agent import is_repeat_or_clarify_request
+
+    # 1. Confusion and repetition requests should NOT trigger farewell
+    confusion_utterances = [
+        "Humko kuch nahi samajh mein aaya",
+        "mujhe kuch samajh nahi aaya",
+        "kuch nahi samjha",
+        "kuch samajh me nahi aaya",
+        "kuch palle nahi pada",
+        "samajh nahi paaye",
+        "i didn't understand",
+        "could you repeat that please",
+        "kya bola aapne",
+        "dobara boliye",
+        "phir se batao",
+    ]
+    for u in confusion_utterances:
+        assert is_farewell_utterance(u) is False, f"False farewell trigger on confusion: {u}"
+        assert is_repeat_or_clarify_request(u) is True, f"Failed to detect repeat/clarify: {u}"
+
+    # 2. Genuine farewells
+    farewell_utterances = [
+        "bye",
+        "goodbye",
+        "thank you bye",
+        "thik hai bye",
+        "kuch nahi",
+        "kuch nahi chahiye",
+    ]
+    for u in farewell_utterances:
+        assert is_farewell_utterance(u) is True, f"Failed to detect farewell: {u}"
+
+
 if __name__ == "__main__":
     test_off_topic_and_anti_trolling()
     test_multi_tenant_isolation_prompts()
+    test_farewell_and_clarification_intent()
     print("🎉 ALL ACCURACY, ANTI-TROLLING & MULTI-TENANT TESTS PASSED!")

@@ -34,23 +34,23 @@ from app.core.fillers import (
     should_use_filler, get_conversational_filler, strip_duplicate_filler
 )
 from app.core.stt_engine import transcribe_pcm
+from app.db.session import sync_engine
+from sqlalchemy import text as sql_text
+from app.services.voice_agent.turn_taking import TurnDetector, SpeculativeTranscriber, UnclearAudioPolicy, BargeInDetector, tail_frames as _tail_frames
 
 router = APIRouter(tags=["Asterisk WebRTC SIP Stream"])
 
 # Audio & VAD configuration (8000Hz, 16-bit mono Linear PCM)
 FRAME_SIZE_BYTES = 320             # 20ms frame of 8kHz 16-bit PCM (160 samples * 2 bytes)
 OUTBOUND_CHUNK_BYTES = 640         # 40ms chunk
-VAD_ENERGY_THRESHOLD = 950         # Calibrated above telephony line noise (~300-800 RMS) for human speech (>1000 RMS)
-VAD_SPEECH_TRIGGER_FRAMES = 5      # ~100ms of sustained speech to begin buffering caller audio
-VAD_SILENCE_TRIGGER_FRAMES = 21    # ~420ms (21 * 20ms) of sustained silence for snappy, sub-500ms conversational turn-taking
-MIN_SPEECH_BYTES = 320 * 8         # Minimum caller audio required (~160ms) to process turn
+VAD_ENERGY_THRESHOLD = int(getattr(settings, "VAD_ENERGY_THRESHOLD", 600))         # Calibrated for human speech (>600 RMS) above telephony line noise (~200-400 RMS)
 
 # Barge-In (Interruption) configuration while AI is speaking
-# 2000 RMS allows clear caller interruption (~2200-3500 RMS normal speech)
-# while rejecting line background noise (~300-800 RMS) and mobile speaker acoustic bleed
-BARGE_IN_ENERGY_THRESHOLD = 2000
-BARGE_IN_SPEECH_TRIGGER_FRAMES = 9   # ~180ms (9 * 20ms) of sustained human speech to interrupt AI playback
-BARGE_IN_IMMUNITY_SECONDS = 0.85     # 850ms protects initial filler/echo onset and prevents acoustic speaker feedback loops
+# Calibrated: human speech (>=800 RMS sustained for ~80ms), rejects background hiss/line noise & acoustic echo
+ENABLE_BARGE_IN = getattr(settings, "ENABLE_BARGE_IN", True)
+BARGE_IN_ENERGY_THRESHOLD = int(getattr(settings, "BARGE_IN_ENERGY_THRESHOLD", 800))
+BARGE_IN_SPEECH_TRIGGER_FRAMES = int(getattr(settings, "BARGE_IN_SPEECH_TRIGGER_FRAMES", 4))   # ~80ms (4 * 20ms) of human speech to interrupt AI playback
+BARGE_IN_IMMUNITY_SECONDS = float(getattr(settings, "BARGE_IN_IMMUNITY_SECONDS", 0.8))        # 0.8s protects initial onset from self-echo
 
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 
@@ -129,22 +129,18 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
     # State tracking
     is_speaking: bool = False
+    is_processing: bool = False
     playback_generation: int = 0
     playback_task: Optional[asyncio.Future[Any]] = None
     turn_task: Optional[asyncio.Task] = None
     call_connect_time: float = asyncio.get_event_loop().time()
 
     # VAD & Turn state
-    audio_buffer: bytearray = bytearray()
-    speech_frame_count: int = 0
-    silence_frame_count: int = 0
-    is_caller_speaking: bool = False
-    consecutive_inaudible_count: int = 0
     speaking_start_time: float = 0.0
+    counted_call: bool = False  # registered against the client's simultaneous-call limit
 
-    # Barge-In rolling window & speech detection (~500ms audio buffer to capture first words of interruption)
-    barge_in_frame_count: int = 0
-    recent_audio_frames: deque = deque(maxlen=25)
+    # Barge-In rolling window & speech detection (~700ms audio buffer to capture first words of interruption)
+    recent_audio_frames: deque = deque(maxlen=35)
 
     async def send_media_msg(chunk: bytes):
         """Direct, zero-overhead outbound telephony audio chunk sender."""
@@ -163,8 +159,9 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
     async def clear_playback():
         """Clears playback queue immediately for instant barge-in."""
-        nonlocal is_speaking, playback_generation, playback_task, turn_task
+        nonlocal is_speaking, is_processing, playback_generation, playback_task, turn_task
         is_speaking = False
+        is_processing = False
         playback_generation += 1
         if playback_task and not playback_task.done():
             playback_task.cancel()
@@ -177,11 +174,13 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
     async def speak_text(text: str, is_final: bool = False, is_escalation: bool = False, esc_num: str = ""):
         """Synthesizes text via Sarvam AI / Deepgram Aura and streams chunks to caller."""
-        nonlocal playback_generation, playback_task, is_speaking, speaking_start_time
+        nonlocal playback_generation, playback_task, is_speaking, is_processing, speaking_start_time
         playback_generation += 1
         current_gen = playback_generation
         is_speaking = True
+        is_processing = False
         speaking_start_time = asyncio.get_event_loop().time()
+        _loop = asyncio.get_event_loop()
 
         clean_text = clean_text_for_speech(text)
         active_lang = agent.session.get("language") if agent and hasattr(agent, "session") else None
@@ -195,28 +194,30 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 sess_data["tts_billable_characters"] = sess_data.get("tts_billable_characters", 0) + len(clean_text)
             SESSIONS[call_id] = sess_data
         print(f"[SIPStream] Synthesizing speech ({len(clean_text)} chars, cached={cached}, lang={active_lang}): '{clean_text[:60]}...'")
-        pacing_start = time.perf_counter()
-        pacing_base = 0
+        pacing_t0 = None
         chunk_idx = 0
         try:
             async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang):
                 if current_gen != playback_generation:
                     break
                 chunk_idx += 1
+                if chunk_idx == 1:
+                    is_speaking = True
+                    is_processing = False
+                    speaking_start_time = asyncio.get_event_loop().time()
                 await send_media_msg(chunk)
-                if chunk_idx <= 2:
-                    await asyncio.sleep(0.001)
-                    pacing_start = time.perf_counter()
-                    pacing_base = chunk_idx
-                else:
-                    target_t = pacing_start + ((chunk_idx - pacing_base) * 0.038)
-                    sleep_dur = max(0.001, target_t - time.perf_counter())
-                    await asyncio.sleep(sleep_dur)
+                # Real-time pacing, fixed 200 ms lead (see process_caller_turn._pace)
+                now = time.perf_counter()
+                if pacing_t0 is None or pacing_t0 + (chunk_idx - 1) * 0.040 < now:
+                    pacing_t0 = now - (chunk_idx - 1) * 0.040
+                delay = pacing_t0 + (chunk_idx - 1) * 0.040 - 0.20 - now
+                await asyncio.sleep(delay if delay > 0.001 else 0)
         except asyncio.CancelledError:
             print(f"[SIPStream] Speech playback cancelled by barge-in")
         except Exception as e:
             print(f"[SIPStream] Error in speech playback: {e}")
         finally:
+            is_processing = False
             if current_gen == playback_generation:
                 # Keep is_speaking True for 400ms hangover to let final WebRTC frames play out cleanly
                 await asyncio.sleep(0.4)
@@ -244,7 +245,7 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
             except Exception:
                 pass
 
-    async def process_caller_turn(caller_text: str):
+    async def process_caller_turn(caller_text: str, eot_time: Optional[float] = None, marks: Optional[Dict[str, float]] = None):
         """
         Pipelined sentence-streaming processing for sub-400ms turnaround time:
         - 0ms instant conversational filler playback (if applicable)
@@ -252,15 +253,17 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
         - Concurrent TTS synthesis per sentence
         - Immediate audio streaming to Asterisk/SIP caller
         """
-        nonlocal agent, is_speaking, playback_task, playback_generation, speaking_start_time
+        nonlocal agent, is_speaking, is_processing, playback_task, playback_generation, speaking_start_time
         if not agent or not caller_text.strip():
             return
         print(f"[SIPStream] Caller Said: '{caller_text}'")
 
         playback_generation += 1
         current_gen = playback_generation
-        is_speaking = True
-        speaking_start_time = asyncio.get_event_loop().time()
+        is_speaking = False
+        is_processing = True
+        marks = marks if marks is not None else {}
+        _loop = asyncio.get_event_loop()
 
         filler_info = None
         if should_use_filler(caller_text, getattr(agent, "session", None)):
@@ -293,8 +296,18 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
             await filler_q.put(None)
             await sentence_master_queue.put(filler_q)
 
-        async def _synth_sentence_worker(s_text: str, is_final: bool, s_queue: asyncio.Queue, is_escalation: bool = False, esc_num: str = ""):
+        async def _synth_sentence_worker(s_text: str, is_final: bool, s_queue: asyncio.Queue, is_escalation: bool = False,
+                                         esc_num: str = "", prev_started: Optional[asyncio.Event] = None,
+                                         my_started: Optional[asyncio.Event] = None):
             try:
+                # Start after the previous sentence has begun producing audio: launching every sentence at once made
+                # them compete at the TTS provider, and the FIRST sentence (the one the caller is waiting on) could
+                # finish last. The next sentence is still prefetched long before it's needed.
+                if prev_started is not None:
+                    try:
+                        await asyncio.wait_for(prev_started.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
                 if current_gen != playback_generation:
                     return
                 clean_s = clean_text_for_speech(s_text)
@@ -314,6 +327,9 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 async for chunk in stream_synthesize_pcm(clean_s, target_sample_rate=8000, language_code=active_lang):
                     if current_gen != playback_generation:
                         break
+                    if my_started is not None and not my_started.is_set():
+                        my_started.set()
+                        marks.setdefault("tts", _loop.time())  # sentence 1 starts first (ordered synthesis)
                     await s_queue.put(chunk)
                 await s_queue.put(("end", is_final, is_escalation, esc_num))
             except Exception as e:
@@ -321,12 +337,15 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 if is_escalation and current_gen == playback_generation:
                     await s_queue.put(("end", is_final, True, esc_num))
             finally:
+                if my_started is not None:
+                    my_started.set()
                 await s_queue.put(None)
 
         async def producer():
             if not agent:
                 return
             sentence_count = 0
+            prev_started: Optional[asyncio.Event] = None
             try:
                 async for item in agent.stream_turn(caller_text, has_filler=has_filler):
                     if current_gen != playback_generation:
@@ -335,9 +354,14 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                     if not sentence or not sentence.strip():
                         continue
                     sentence_count += 1
+                    marks.setdefault("llm", _loop.time())
                     s_queue = asyncio.Queue()
                     await sentence_master_queue.put(s_queue)
-                    w_task = asyncio.create_task(_synth_sentence_worker(sentence, is_final, s_queue, is_escalation=escalate, esc_num=esc_num))
+                    my_started = asyncio.Event()
+                    w_task = asyncio.create_task(_synth_sentence_worker(
+                        sentence, is_final, s_queue, is_escalation=escalate, esc_num=esc_num,
+                        prev_started=prev_started, my_started=my_started))
+                    prev_started = my_started
                     tts_workers.append(w_task)
                 if tts_workers:
                     await asyncio.gather(*tts_workers, return_exceptions=True)
@@ -378,14 +402,28 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 await sentence_master_queue.put(None)
 
         async def consumer():
-            nonlocal is_speaking, speaking_start_time
+            nonlocal is_speaking, is_processing, speaking_start_time
             is_final_call = False
             is_escalate_call = False
             escalate_target_number = ""
             chunk_idx = 0
-            speaking_start_time = asyncio.get_event_loop().time()
-            pacing_start = time.perf_counter()
-            pacing_base = 0
+            pacing_t0: Optional[float] = None
+            LEAD_S = 0.20  # stay exactly this far ahead of real-time playback in the WebRTC track queue
+
+            async def _pace(idx: int):
+                # Real-time pacing with a fixed lead. The old 38 ms-per-40 ms-chunk clock ran 5% fast, so the bridge
+                # queue grew (~0.5 s after a 10 s reply) and "agent finished speaking" fired while audio was still
+                # queued: caller speech in that tail wasn't treated as barge-in and agent echo could open a turn.
+                nonlocal pacing_t0
+                now = time.perf_counter()
+                if pacing_t0 is None or (pacing_t0 + (idx - 1) * 0.040) < now:
+                    # Start, or the queue ran dry (e.g. next sentence's TTS arrived late): re-anchor so this chunk
+                    # plays now and the next ~200 ms go out immediately to rebuild the lead, instead of bursting
+                    # everything we "fell behind" by into the queue.
+                    pacing_t0 = now - (idx - 1) * 0.040
+                target_t = pacing_t0 + (idx - 1) * 0.040 - LEAD_S
+                delay = target_t - now
+                await asyncio.sleep(delay if delay > 0.001 else 0)
 
             try:
                 while True:
@@ -409,23 +447,36 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                             continue
                         if isinstance(item, bytes):
                             chunk_idx += 1
+                            if not is_speaking:
+                                is_speaking = True
+                                is_processing = False
+                                speaking_start_time = asyncio.get_event_loop().time()
+                                if eot_time:
+                                    # One line per turn, split by stage (all relative to the end-of-turn decision)
+                                    t_out = speaking_start_time
+                                    def _d(a, b):
+                                        return f"{(marks[b] - marks[a]) * 1000:.0f}" if a in marks and b in marks else "-"
+                                    marks["eot"], marks["out"] = eot_time, t_out
+                                    gap_ms = (t_out - eot_time) * 1000
+                                    print(f"[SIPStream] ⏱️ Turn latency: caller silence {detector.end_silence_ms}ms (VAD) + "
+                                          f"STT wait {_d('eot', 'stt')}ms + LLM 1st sentence {_d('stt', 'llm')}ms + "
+                                          f"TTS 1st audio {_d('llm', 'tts')}ms + send {_d('tts', 'out')}ms = "
+                                          f"{gap_ms + detector.end_silence_ms:.0f}ms after caller stopped talking")
                             await send_media_msg(item)
+                            await _pace(chunk_idx)
 
-                            # Jitter-buffered pacing: feed first 6 chunks (240ms) immediately to WebRTC buffer
-                            if chunk_idx <= 6:
-                                await asyncio.sleep(0.001)
-                                pacing_start = time.perf_counter() + 0.12  # 120ms safety buffer ahead of real-time
-                                pacing_base = chunk_idx
-                            else:
-                                target_t = pacing_start + ((chunk_idx - pacing_base) * 0.038)
-                                sleep_dur = target_t - time.perf_counter()
-                                if sleep_dur > 0.002:
-                                    await asyncio.sleep(min(sleep_dur, 0.040))
-                                else:
-                                    await asyncio.sleep(0.001)
+                    # Natural inter-sentence conversational breathing pause (~200ms)
+                    if chunk_idx > 0 and not is_final_call and not is_escalate_call and current_gen == playback_generation:
+                        for _ in range(5):
+                            if current_gen != playback_generation:
+                                break
+                            chunk_idx += 1
+                            await send_media_msg(b"\x00" * 640)
+                            await _pace(chunk_idx)
             except Exception as e:
                 print(f"[SIPStream Consumer Error] {e}")
             finally:
+                is_processing = False
                 if current_gen == playback_generation:
                     # Hangover guard: Keep is_speaking=True for 400ms after the last chunk
                     # to ensure Asterisk WebRTC track completely plays out the last word without self-barge-in!
@@ -462,6 +513,73 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
         except asyncio.CancelledError:
             pass
 
+    # ---------------- Turn taking (shared module) ----------------
+    detector = TurnDetector()
+    barge_in = BargeInDetector(trigger_ms=BARGE_IN_SPEECH_TRIGGER_FRAMES * 20)  # setting is in 20 ms frames
+    thinking_barge_in = BargeInDetector(trigger_ms=160)
+    unclear_policy = UnclearAudioPolicy()
+    pending_turn_audio: bytes = b""  # caller audio whose transcript hasn't reached the agent yet
+
+    async def _stt_for_turn(audio: bytes, dictating: bool):
+        lang_hint = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+        return await transcribe_audio_pcm(audio, sample_rate=8000, language_hint=lang_hint, is_dictating=dictating)
+
+    speculative = SpeculativeTranscriber(_stt_for_turn)
+
+    def _apply_caller_language(user_text: str, detected_lang: str):
+        if not (agent and getattr(agent, "session", None)):
+            return
+        from app.core.voice_agent import detect_language_switch_intent
+        switch_intent = detect_language_switch_intent(user_text, tenant_id=agent.tenant_id, config=agent.config)
+        if switch_intent:
+            agent.session["language"] = switch_intent[0]
+        elif detected_lang:
+            neutral_words = {"hello", "hi", "hey", "ok", "okay", "yes", "yeah", "yep", "hmm", "haan", "ji"}
+            if not (user_text.lower().strip(" .!?") in neutral_words and agent.session.get("language")):
+                agent.session["language"] = detected_lang
+        elif not agent.session.get("language"):
+            agent.session["language"] = "en-IN"
+
+    async def handle_end_of_turn(audio: bytes, speculation_valid: bool, dictating: bool, eot_time: float):
+        """Runs as a task so the media loop keeps reading audio (STT used to be awaited inline)."""
+        nonlocal is_processing, pending_turn_audio
+        t0 = time.perf_counter()
+        user_text, detected_lang = await speculative.finalize(audio, speculation_valid, dictating)
+        stt_ms = (time.perf_counter() - t0) * 1000
+        audio_ms = len(audio) // 16
+        if call_id in SESSIONS:
+            sess_data = SESSIONS[call_id]
+            sess_data["stt_audio_seconds"] = sess_data.get("stt_audio_seconds", 0.0) + audio_ms / 1000.0
+            if user_text:
+                sess_data["stt_characters"] = sess_data.get("stt_characters", 0) + len(user_text)
+            SESSIONS[call_id] = sess_data
+
+        if not user_text or len(user_text.strip()) <= 1:
+            pending_turn_audio = b""
+            active_lang = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+            from app.core.tenant_service import get_tenant_escalation_target
+            esc_num, _ = get_tenant_escalation_target(tenant_id)
+            from app.services.tenant.entitlements import feature_enabled
+            action = unclear_policy.on_unclear(audio_ms, can_escalate=bool(esc_num) and feature_enabled(tenant_id, "human_transfer"))
+            print(f"[SIPStream] Unclear caller audio ({audio_ms}ms, stt {stt_ms:.0f}ms) -> {action}")
+            is_processing = False
+            from app.core.tts_engine import get_inaudible_prompt_message, get_still_unclear_message, get_graceful_transfer_message
+            if action == "reprompt":
+                await speak_text(get_inaudible_prompt_message(active_lang))
+            elif action == "reprompt_again":
+                await speak_text(get_still_unclear_message(active_lang))
+            elif action == "escalate":
+                await speak_text(get_graceful_transfer_message(active_lang), is_escalation=True, esc_num=esc_num)
+            return
+
+        unclear_policy.on_clear()
+        pending_turn_audio = b""
+        _apply_caller_language(user_text, detected_lang)
+        reused = "speculative" if speculation_valid and stt_ms < 50 else "fresh"
+        print(f"[SIPStream] 🎙️ Caller ({audio_ms}ms audio, STT wait {stt_ms:.0f}ms {reused}): '{user_text}' "
+              f"[{detected_lang} -> {agent.session.get('language') if agent else '-'}]")
+        await process_caller_turn(user_text, eot_time=eot_time, marks={"stt": asyncio.get_event_loop().time()})
+
     max_call_sec: float = float(settings.MAX_CALL_DURATION_SECONDS)
 
     # Main WebSocket Loop
@@ -490,16 +608,18 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                     tid, aid = resolve_did_route(caller_phone)
                 
                 if not tid and call_id:
-                    try:
+                    def _lookup_call_route(cid: str):
                         with sync_engine.connect() as conn:
-                            db_row = conn.execute(text("SELECT tenant_id, agent_id FROM calls WHERE call_id = :cid"), {"cid": call_id}).fetchone()
-                            if db_row and db_row[0]:
-                                tid = db_row[0]
-                                aid = aid or db_row[1]
+                            return conn.execute(sql_text("SELECT tenant_id, agent_id FROM calls WHERE call_id = :cid"), {"cid": cid}).fetchone()
+                    try:
+                        db_row = await asyncio.to_thread(_lookup_call_route, call_id)
+                        if db_row and db_row[0]:
+                            tid = db_row[0]
+                            aid = aid or db_row[1]
                     except Exception:
                         pass
 
-                tenant_id = data.get("tenant_id") or tenant_id or tid or "cl_idigitalstudie_82d5"
+                tenant_id = data.get("tenant_id") or tenant_id or tid or "cloudintellect"
                 agent_id = data.get("agent_id") or agent_id or aid
                 call_connect_time = asyncio.get_event_loop().time()
 
@@ -507,20 +627,35 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
                 # Financial Guardrail: Verify prepaid wallet balance before processing call
                 from app.services.tenant.tenant_service import check_tenant_wallet_balance
-                bal_ok, curr_bal, bal_msg = check_tenant_wallet_balance(tenant_id, min_required=10.0)
+                bal_ok, curr_bal, bal_msg = await asyncio.to_thread(check_tenant_wallet_balance, tenant_id, 10.0)
                 if not bal_ok:
                     print(f"[SIPStream] 🛑 Inbound SIP call rejected for {tenant_id}: {bal_msg}")
-                    rejection_msg = "Kshama kijiye, is line par baat karne ke liye paryapt credit uplabdh nahi hai. Kripya apne administrator se sampark karein."
-                    playback_task = asyncio.create_task(speak_text(rejection_msg, is_final=True))
+                    rejection_msg = "Sorry, this line isn't able to take calls right now. Please try again a little later. Thank you!"
+                    # Awaited: as a background task it was cancelled by the cleanup below before a word was played
+                    await speak_text(rejection_msg, is_final=True)
                     break
+
+                # Plan entitlements: inbound AI enabled, and the client's simultaneous-call limit
+                from app.services.tenant import entitlements as ent
+                await asyncio.to_thread(ent.get_entitlements, tenant_id)  # warm cache off the event loop
+                if not str(call_id).startswith("sip_out_") and not ent.feature_enabled(tenant_id, "inbound_calls"):
+                    print(f"[SIPStream] 🛑 Inbound AI calls not enabled for {tenant_id}")
+                    await speak_text("Sorry, this line isn't able to take calls right now. Please try again later. Thank you!", is_final=True)
+                    break
+                if not ent.call_started(tenant_id, call_id):
+                    print(f"[SIPStream] 🛑 {tenant_id} is at its simultaneous-call limit; declining {call_id}")
+                    await speak_text("Sorry, all our lines are busy right now. Please call back in a few minutes. Thank you!", is_final=True)
+                    break
+                counted_call = True
 
                 # Dynamic maximum duration bounded by prepaid balance (assuming max retail rate ~₹5/min)
                 max_call_sec = min(float(settings.MAX_CALL_DURATION_SECONDS), max(60.0, (curr_bal / 5.0) * 60.0))
 
-                agent = VoiceAgent(call_id=call_id, tenant_id=tenant_id, caller_number=caller_phone, agent_id=agent_id)
+                # DB-backed setup runs in a worker thread: on the event loop it stalled every live call's audio.
+                agent = await asyncio.to_thread(VoiceAgent, call_id=call_id, tenant_id=tenant_id, caller_number=caller_phone, agent_id=agent_id)
                 # Pre-warm tenant knowledge in RAM so Turn 1 has 0ms lookup latency
                 from app.core import rag_engine
-                rag_engine.get_tenant_knowledge_text(tenant_id)
+                await asyncio.to_thread(rag_engine.get_tenant_knowledge_text, tenant_id)
                 greeting = agent.get_greeting()
                 playback_task = asyncio.create_task(speak_text(greeting))
 
@@ -530,15 +665,15 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 active_lang = agent.session.get("language", "hi-IN") if agent and hasattr(agent, "session") and agent.session else "hi-IN"
                 if active_lang.startswith("en"):
                     apology = (
-                        "I apologize, but our senior counselor is currently assisting another student on the line. "
-                        "I have marked your query for an immediate priority callback on this number. "
-                        "Meanwhile, how else may I help you with our courses or admissions?"
+                        "Ah, I'm sorry, it looks like our counselors are all on other calls right now. "
+                        "I've put you down for a priority callback on this number, so someone will call you shortly. "
+                        "In the meantime, I'm happy to keep helping. What else would you like to know?"
                     )
                 else:
                     apology = (
-                        "Maaf kijiye, hamare senior counselor abhi doosri call par vyast hain. "
-                        "Maine aapka number priority callback ke liye note kar liya hai, hamari team aapse turant sampark karegi. "
-                        "Tab tak kya main aapki kisi aur vishay mein sahayata kar sakti hoon?"
+                        "Sorry, abhi hamare counselors doosri calls par busy hain. "
+                        "Maine aapka number priority callback ke liye note kar liya hai, team aapko jaldi call karegi. "
+                        "Tab tak main help karti rahun? Aur kya jaanna hai aapko?"
                     )
 
                 # Reset escalation state so agent returns to active dialogue
@@ -574,121 +709,64 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                     continue
 
                 energy = pcm_rms(raw_bytes, 2)
+                now_t = asyncio.get_event_loop().time()
+                call_elapsed = now_t - call_connect_time
+                turn_speech_elapsed = now_t - speaking_start_time
 
-                # Barge-in check while agent is speaking
-                # Provide immunity:
-                # 1. 4.5s call connect window so pickup noise and line clicks never abort opening greeting
-                # 2. 1.5s turn window from speaking_start_time so conversational fillers & opening sentence cannot be interrupted by self-echo or trailing speech
-                call_elapsed = asyncio.get_event_loop().time() - call_connect_time
-                turn_speech_elapsed = asyncio.get_event_loop().time() - speaking_start_time
-
+                # A. Caller talks over the agent (barge-in)
                 if is_speaking:
-                    recent_audio_frames.append(raw_bytes)
-                    can_barge_in = (call_elapsed > 1.2) and (turn_speech_elapsed > BARGE_IN_IMMUNITY_SECONDS)
-                    if can_barge_in and energy >= BARGE_IN_ENERGY_THRESHOLD:
-                        barge_in_frame_count += 1
-                        if barge_in_frame_count >= BARGE_IN_SPEECH_TRIGGER_FRAMES:
-                            print(f"[SIPStream] >>> BARGE-IN! Caller interrupted agent (energy={energy} >= {BARGE_IN_ENERGY_THRESHOLD}, sustained {barge_in_frame_count * 20}ms). Halting speech...")
-                            await clear_playback()
-                            is_caller_speaking = True
-                            speech_frame_count = barge_in_frame_count
-                            silence_frame_count = 0
-                            barge_in_frame_count = 0
-                            audio_buffer.clear()
-                            for chunk in recent_audio_frames:
-                                audio_buffer.extend(chunk)
-                            recent_audio_frames.clear()
-                    else:
-                        # Smooth decay: allow natural syllable micro-pauses without instantly wiping out the counter
-                        if barge_in_frame_count > 0:
-                            barge_in_frame_count = max(0, barge_in_frame_count - 1)
-
-                    if is_speaking:
+                    if not ENABLE_BARGE_IN:
                         continue
+                    recent_audio_frames.append(raw_bytes)
+                    barge_thresh = max(BARGE_IN_ENERGY_THRESHOLD, detector.threshold + 200)
+                    can_barge_in = (call_elapsed > 1.2) and (turn_speech_elapsed > BARGE_IN_IMMUNITY_SECONDS)
+                    if barge_in.feed(len(raw_bytes), energy, barge_thresh, enabled=can_barge_in):
+                        print(f"[SIPStream] >>> BARGE-IN (energy={energy} >= {barge_thresh}). Halting speech...")
+                        await clear_playback()
+                        speculative.invalidate()
+                        # ~200 ms before the trigger so the first syllable isn't clipped
+                        detector.start_from_frames(_tail_frames(recent_audio_frames, 200))
+                        recent_audio_frames.clear()
+                    continue
 
-                # Caller turn VAD (only when AI is not speaking)
-                barge_in_frame_count = 0
+                # B. Caller keeps talking while the agent is still thinking (STT/LLM in flight). The agent is
+                # silent, so there's no echo: use the normal speech threshold (was a fixed 900 RMS, which dropped
+                # normal-volume continuations). Words not yet transcribed are merged into the new turn.
+                if is_processing:
+                    recent_audio_frames.append(raw_bytes)
+                    if thinking_barge_in.feed(len(raw_bytes), energy, detector.threshold, enabled=ENABLE_BARGE_IN):
+                        prefix = pending_turn_audio
+                        print(f"[SIPStream] >>> Caller continued speaking while agent was thinking (merge {len(prefix) // 16}ms of earlier audio)")
+                        await clear_playback()
+                        speculative.invalidate()
+                        detector.start_from_frames(_tail_frames(recent_audio_frames, 200), prefix_audio=prefix)
+                        pending_turn_audio = b""
+                        recent_audio_frames.clear()
+                    continue
+
+                # C. Caller has the floor: VAD with adaptive noise floor + speculative STT
+                barge_in.reset()
+                thinking_barge_in.reset()
                 recent_audio_frames.append(raw_bytes)
-
-                if energy >= VAD_ENERGY_THRESHOLD:
-                    speech_frame_count += 1
-                    silence_frame_count = 0
-                    if not is_caller_speaking and speech_frame_count >= VAD_SPEECH_TRIGGER_FRAMES:
-                        is_caller_speaking = True
-                        if not audio_buffer and recent_audio_frames:
-                            for chunk in list(recent_audio_frames)[:-1]:
-                                audio_buffer.extend(chunk)
-                else:
-                    silence_frame_count += 1
-                    if silence_frame_count > 2:
-                        speech_frame_count = 0
-
-                if is_caller_speaking:
-                    audio_buffer.extend(raw_bytes)
-
-                # End of Turn detection
-                # Adaptive Silence Threshold: allow 1.4s (70 frames) of breathing room when dictating email/phone
-                sess_check = SESSIONS.get(call_id, {})
-                b_ctx = sess_check.get("brochure_context", {})
+                sess_check = SESSIONS.get(call_id, {}) or {}
+                b_ctx = sess_check.get("brochure_context", {}) or {}
                 is_dictating = bool(b_ctx.get("active") and b_ctx.get("step") in ("ask_email", "ask_whatsapp_number"))
-                effective_silence_frames = 70 if is_dictating else VAD_SILENCE_TRIGGER_FRAMES
 
-                if is_caller_speaking and silence_frame_count >= effective_silence_frames:
-                    is_caller_speaking = False
-                    speech_frame_count = 0
-                    silence_frame_count = 0
-
-                    if len(audio_buffer) >= MIN_SPEECH_BYTES:
-                        captured_audio = bytes(audio_buffer)
-                        audio_dur = round(len(captured_audio) / 16000.0, 2)
-                        audio_buffer.clear()
-                        lang_hint = agent.session.get("language", "en-IN") if agent and hasattr(agent, "session") and agent.session else "en-IN"
-                        user_text, detected_lang = await transcribe_audio_pcm(
-                            captured_audio, 
-                            sample_rate=8000, 
-                            language_hint=lang_hint,
-                            is_dictating=is_dictating
-                        )
-                        if call_id in SESSIONS:
-                            SESSIONS[call_id]["stt_audio_seconds"] = SESSIONS[call_id].get("stt_audio_seconds", 0.0) + audio_dur
-                            if user_text:
-                                SESSIONS[call_id]["stt_characters"] = SESSIONS[call_id].get("stt_characters", 0) + len(user_text)
-                        if user_text and len(user_text.strip()) > 1:
-                            consecutive_inaudible_count = 0
-                            if agent and hasattr(agent, "session") and agent.session:
-                                from app.core.voice_agent import detect_language_switch_intent
-                                switch_intent = detect_language_switch_intent(user_text, tenant_id=agent.tenant_id, config=agent.config)
-                                if switch_intent:
-                                    agent.session["language"] = switch_intent[0]
-                                elif any(k in user_text.lower() for k in ["speak in english", "speak english", "in english", "english please", "switch to english", "talk in english", "can you speak english", "only english"]):
-                                    agent.session["language"] = "en-IN"
-                                elif detected_lang:
-                                    neutral_words = {"hello", "hi", "hey", "ok", "okay", "yes", "yeah", "yep", "hmm"}
-                                    if user_text.lower().strip() in neutral_words and agent.session.get("language"):
-                                        pass
-                                    else:
-                                        agent.session["language"] = detected_lang
-                                elif not agent.session.get("language"):
-                                    agent.session["language"] = detected_lang or "en-IN"
-                                current_lang = agent.session.get("language")
-                                print(f"[SIPStream] 🎙️ Caller Audio: '{user_text}' | Detected Lang: {detected_lang} -> Active Session Lang: {current_lang}")
-                            await clear_playback()
-                            turn_task = asyncio.create_task(process_caller_turn(user_text))
-                        else:
-                            consecutive_inaudible_count += 1
-                            active_lang = agent.session.get("language", "hi-IN") if agent and hasattr(agent, "session") else "hi-IN"
-                            if consecutive_inaudible_count == 1:
-                                from app.core.tts_engine import get_inaudible_prompt_message
-                                prompt_text = get_inaudible_prompt_message(active_lang)
-                                playback_task = asyncio.create_task(speak_text(prompt_text))
-                            elif consecutive_inaudible_count >= 2:
-                                from app.core.tts_engine import get_graceful_transfer_message
-                                from app.core.tenant_service import get_tenant_escalation_target
-                                esc_num, _ = get_tenant_escalation_target(tenant_id)
-                                transfer_msg = get_graceful_transfer_message(active_lang)
-                                playback_task = asyncio.create_task(speak_text(transfer_msg, is_escalation=True, esc_num=esc_num))
-                    else:
-                        audio_buffer.clear()
+                ev = detector.feed(raw_bytes, energy, dictating=is_dictating)
+                if ev is None or ev.kind == "speech_start":
+                    continue
+                if ev.kind == "speculate":
+                    speculative.speculate(ev.audio, is_dictating)
+                elif ev.kind in ("resumed", "discard"):
+                    speculative.invalidate()
+                elif ev.kind == "end":
+                    if turn_task and not turn_task.done():
+                        turn_task.cancel()
+                    is_processing = True
+                    pending_turn_audio = ev.audio
+                    turn_task = asyncio.create_task(
+                        handle_end_of_turn(ev.audio, ev.speculation_valid, is_dictating, now_t)
+                    )
 
             # 3. STOP EVENT (Call Ended)
             elif event == "stop":
@@ -711,6 +789,9 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 turn_task.cancel()
         except Exception:
             pass
+        if counted_call:
+            from app.services.tenant import entitlements as ent
+            ent.call_ended(tenant_id, call_id)
         if call_id in SESSIONS:
             sess = SESSIONS[call_id]
             is_tr = sess.get("transfer_requested", False) or sess.get("state") == "TRANSFERRED"
@@ -719,10 +800,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 _log_call_end(call_id, outcome, is_tr)
             except Exception as le:
                 print(f"[SIPStream] Error logging call end: {le}")
-            try:
-                generate_executive_summary(call_id, outcome=outcome)
-            except Exception as e:
-                print(f"[SIPStream] Summary error: {e}")
+            # The summary is generated once by log_call_end (in a background thread). It used to also run here,
+            # synchronously, freezing every live call's audio and doubling LLM usage per call.
         print(f"[SIPStream] Call session closed: {call_id}")
 
 

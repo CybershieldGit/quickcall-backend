@@ -370,6 +370,8 @@ def create_sub_client(req: SubClientCreateRequest, auth: Dict[str, Any] = Depend
             })
 
         conn.commit()
+        from app.services.tenant.entitlements import assign_plan_for_new_tenant
+        assign_plan_for_new_tenant(tenant_id, req.plan or "starter", updated_by="reseller")
 
         # Invalidate in-memory caches
         try:

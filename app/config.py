@@ -26,7 +26,7 @@ def _required_secret(name: str) -> str:
     return secrets.token_urlsafe(48)
 
 class Settings:
-    PROJECT_NAME: str = "Enterprise Voice Agent Platform (iDigitalStudies)"
+    PROJECT_NAME: str = "Enterprise Voice Agent Platform (Cloud Intellect)"
     PORT: int = int(os.getenv("PORT", 8001))
     HOST: str = os.getenv("HOST", "0.0.0.0")
     
@@ -72,6 +72,7 @@ class Settings:
     DEEPGRAM_API_KEY: str = os.getenv("DEEPGRAM_API_KEY", "")
     ELEVENLABS_API_KEY: str = os.getenv("ELEVENLABS_API_KEY", "")
     ELEVENLABS_VOICE_ID: str = os.getenv("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
+    ELEVENLABS_MODEL_ID: str = os.getenv("ELEVENLABS_MODEL_ID", "eleven_turbo_v2_5")
     
     # Exotel Configuration
     EXOTEL_ACCOUNT_SID: str = os.getenv("EXOTEL_ACCOUNT_SID", "")
@@ -80,6 +81,8 @@ class Settings:
     EXOTEL_SUBDOMAIN: str = os.getenv("EXOTEL_SUBDOMAIN", "api.exotel.com")
     EXOTEL_CALLER_ID: str = os.getenv("EXOTEL_CALLER_ID", "")
     EXOTEL_APP_ID: str = os.getenv("EXOTEL_APP_ID", "")
+    # Place outbound calls via Exotel when the RP Digital SIP line is unavailable. Off: RP Digital is the carrier.
+    ENABLE_EXOTEL_FALLBACK: bool = os.getenv("ENABLE_EXOTEL_FALLBACK", "false").lower() in ("true", "1", "yes")
     raw_esc = os.getenv("DEFAULT_ESCALATION_NUMBER", "").replace(" ", "").replace("-", "").strip()
     # Platform-wide human fallback for transfers when a tenant/agent has none. Empty disables the fallback.
     DEFAULT_ESCALATION_NUMBER: str = raw_esc if len(raw_esc) >= 10 else ""
@@ -114,6 +117,12 @@ class Settings:
     SARVAM_SPEAKER: str = os.getenv("SARVAM_SPEAKER", "ritu")
     SARVAM_MODEL: str = os.getenv("SARVAM_MODEL", "bulbul:v3")
     SARVAM_LANGUAGE_CODE: str = os.getenv("SARVAM_LANGUAGE_CODE", "en-IN")
+    # Saaras STT output: 'translit' = romanized Hinglish (matches the agent's text pipeline), 'transcribe' = native script
+    SARVAM_STT_MODE: str = os.getenv("SARVAM_STT_MODE", "translit")
+    # Telephony delivery: Sarvam recommends pace ~1.1 on phone lines (1.0 sounds slow/laid-back on 8 kHz audio).
+    SARVAM_PACE: float = float(os.getenv("SARVAM_PACE", "1.1"))
+    # bulbul:v3 expressiveness (0.01-1.0). Higher = livelier, more varied intonation; lower = steadier.
+    SARVAM_TEMPERATURE: float = float(os.getenv("SARVAM_TEMPERATURE", "0.7"))
 
     # Office Room Acoustic Presence (Simulates live admissions office desk presence & subtle room reflection)
     ENABLE_OFFICE_ACOUSTICS: bool = os.getenv("ENABLE_OFFICE_ACOUSTICS", "false").lower() in ("true", "1", "yes")
@@ -122,6 +131,12 @@ class Settings:
     # Headset Microphone & Admissions Office Floor Ambience (Background counselor chatter + typing)
     ENABLE_HEADSET_OFFICE_SOUND: bool = os.getenv("ENABLE_HEADSET_OFFICE_SOUND", "false").lower() in ("true", "1", "yes")
     OFFICE_AMBIENCE_LEVEL: float = float(os.getenv("OFFICE_AMBIENCE_LEVEL", "0.0"))
+
+    # Telephony Barge-In (Interruption) Thresholds
+    ENABLE_BARGE_IN: bool = os.getenv("ENABLE_BARGE_IN", "true").lower() in ("true", "1", "yes")
+    BARGE_IN_ENERGY_THRESHOLD: int = int(os.getenv("BARGE_IN_ENERGY_THRESHOLD", "800"))
+    BARGE_IN_SPEECH_TRIGGER_FRAMES: int = int(os.getenv("BARGE_IN_SPEECH_TRIGGER_FRAMES", "4"))   # ~80ms (4 * 20ms) of sustained human speech to interrupt AI playback
+    BARGE_IN_IMMUNITY_SECONDS: float = float(os.getenv("BARGE_IN_IMMUNITY_SECONDS", "0.4"))      # 400ms protects initial onset without locking out quick interruptions
 
     # Redis Cloud Configuration (Semantic Cache)
     REDIS_URL: str = os.getenv("REDIS_URL", "")
@@ -174,6 +189,12 @@ class Settings:
     # Default Brochure Details
     DEFAULT_BROCHURE_URL: str = os.getenv("DEFAULT_BROCHURE_URL", "")
     DEFAULT_BROCHURE_TITLE: str = os.getenv("DEFAULT_BROCHURE_TITLE", "Course Curriculum & Information Brochure")
+
+    # Redis semantic answer cache. Cached answers are identical for every caller and ignore the conversation
+    # (no reaction to what the caller said, can't tailor to their background), so they're off by default.
+    ENABLE_SEMANTIC_ANSWER_CACHE: bool = os.getenv("ENABLE_SEMANTIC_ANSWER_CACHE", "false").lower() in ("true", "1", "yes")
+    # Auto-save frequently asked LLM answers into that cache. Answers are now personalised, so off by default.
+    SEMANTIC_CACHE_AUTO_PROMOTE: bool = os.getenv("SEMANTIC_CACHE_AUTO_PROMOTE", "false").lower() in ("true", "1", "yes")
 
     # Conversational Fillers Toggle (Disabled by default to avoid unnatural/canned prefixes)
     ENABLE_CONVERSATIONAL_FILLERS: bool = os.getenv("ENABLE_CONVERSATIONAL_FILLERS", "false").lower() in ("true", "1", "yes")

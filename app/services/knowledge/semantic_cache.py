@@ -588,7 +588,7 @@ def get_all_cached_questions(tenant_id: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
-async def seed_core_admissions_faqs(tenant_id: str = "idigitalstudies"):
+async def seed_core_admissions_faqs(tenant_id: str = "cloudintellect"):
     """
     Seeds frequently asked admissions and service questions into Redis Vector Semantic Cache.
     Instantly eliminates LLM API cost & cuts turnaround latency to <10ms for common caller inquiries.

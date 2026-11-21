@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """
+EXOTEL-ONLY test script. Production calls use RP Digital: place them from the dashboard or the /outbound API.
 Trigger Outbound AI Voice Call via Exotel
 Usage:
     python3 make_call.py [phone_number]

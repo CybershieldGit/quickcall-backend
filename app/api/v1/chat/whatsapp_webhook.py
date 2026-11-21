@@ -84,11 +84,16 @@ def _signature_required() -> bool:
 async def _process_and_reply_whatsapp(
     from_number: str,
     user_text: str,
-    tenant_id: str = "idigitalstudies"
+    tenant_id: str = "cloudintellect"
 ):
     """
     Background worker that runs RAG LLM turn for WhatsApp message and sends reply.
     """
+    from app.services.tenant.entitlements import get_entitlements
+    ent_info = await asyncio.to_thread(get_entitlements, tenant_id)
+    if not ent_info["features"].get("whatsapp_bot"):
+        print(f"[WhatsApp] Chatbot not enabled for {tenant_id}; ignoring message")
+        return
     try:
         clean_msg = (user_text or "").strip()
         if not clean_msg:
@@ -231,7 +236,7 @@ async def handle_whatsapp_webhook(
                             _process_and_reply_whatsapp,
                             from_number=from_num,
                             user_text=user_text,
-                            tenant_id="idigitalstudies"
+                            tenant_id="cloudintellect"
                         )
 
         return {"status": "ok", "provider": "meta"}
@@ -253,7 +258,7 @@ async def handle_whatsapp_webhook(
                 _process_and_reply_whatsapp,
                 from_number=from_num,
                 user_text=body_text,
-                tenant_id="idigitalstudies"
+                tenant_id="cloudintellect"
             )
         return Response(content="<Response></Response>", media_type="application/xml")
 

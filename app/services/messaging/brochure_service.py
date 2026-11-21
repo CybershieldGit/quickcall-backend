@@ -296,7 +296,7 @@ async def send_whatsapp_message(
     message: str,
     media_url: Optional[str] = None,
     media_filename: Optional[str] = None,
-    tenant_id: str = "idigitalstudies"
+    tenant_id: str = "cloudintellect"
 ) -> Dict[str, Any]:
     """
     Sends a WhatsApp message via Meta Cloud API, Twilio WhatsApp, or Mock Logger.
@@ -396,7 +396,7 @@ async def send_email_message(
     body_text: str,
     body_html: Optional[str] = None,
     attachment_url: Optional[str] = None,
-    tenant_id: str = "idigitalstudies"
+    tenant_id: str = "cloudintellect"
 ) -> Dict[str, Any]:
     """
     Sends an Email via SMTP, SendGrid, or Mock Logger with complete per-tenant isolation:
@@ -410,7 +410,7 @@ async def send_email_message(
     tid = normalize_tenant_id(tenant_id)
     cfg = load_tenant_config(tid) or {}
     rules = cfg.get("business_rules", {})
-    b_name = cfg.get("business_name") or ("iDigitalStudies" if "digital" in tid else "Customer Support")
+    b_name = cfg.get("business_name") or "Cloud Intellect"
 
     sender_name = rules.get("sender_name") or f"{b_name} Support"
     tenant_email = rules.get("sender_email") or rules.get("reply_to_email") or cfg.get("email")
@@ -447,7 +447,7 @@ async def send_email_message(
         if body_html:
             content_list.append({"type": "text/html", "value": body_html})
 
-        from_email = rules.get("sender_email") or settings.SENDGRID_FROM_EMAIL or "admissions@idigitalstudies.com"
+        from_email = rules.get("sender_email") or settings.SENDGRID_FROM_EMAIL or "info@cloudintellect.in"
         payload = {
             "personalizations": [{"to": [{"email": to_email}]}],
             "from": {"email": from_email, "name": sender_name},
@@ -645,7 +645,7 @@ def get_tenant_brochure_url(tenant_id: str) -> str:
     if os.path.exists(local_brochure):
         return f"/api/v1/tenant/brochure/{tid}"
 
-    return getattr(settings, "DEFAULT_BROCHURE_URL", "https://idigitalstudies.com/assets/brochure.pdf")
+    return getattr(settings, "DEFAULT_BROCHURE_URL", "https://cloudintellect.in/brochure")
 
 
 async def send_brochure(
@@ -666,8 +666,8 @@ async def send_brochure(
     cfg = load_tenant_config(tid) or {}
     rules = cfg.get("business_rules", {})
 
-    b_name = cfg.get("business_name") or ("iDigitalStudies" if "digital" in tid else "Customer Support")
-    advisor = rules.get("agent_name") or rules.get("advisor_name") or ("Aanya" if "digital" in tid else "Advisor")
+    b_name = cfg.get("business_name") or "Cloud Intellect"
+    advisor = rules.get("agent_name") or rules.get("advisor_name") or "Riya"
     
     # 1. Resolve tenant-specific brochure URL
     brochure_url = get_tenant_brochure_url(tid)

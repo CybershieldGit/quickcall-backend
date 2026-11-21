@@ -36,6 +36,7 @@ from app.core.fillers import (
     should_use_filler, get_conversational_filler, strip_duplicate_filler
 )
 from app.core.stt_engine import transcribe_pcm
+from app.services.voice_agent.turn_taking import TurnDetector, SpeculativeTranscriber, UnclearAudioPolicy, BargeInDetector, tail_frames as _tail_frames
 from app.core.call_monitor import CallMonitor
 
 router = APIRouter(tags=["Exotel Voicebot Realtime"])
@@ -43,16 +44,17 @@ router = APIRouter(tags=["Exotel Voicebot Realtime"])
 # Audio & VAD configuration (8000Hz, 16-bit mono Linear PCM)
 FRAME_SIZE_BYTES = 320             # 20ms frame of 8kHz 16-bit PCM (160 samples * 2 bytes)
 OUTBOUND_CHUNK_BYTES = 640         # 40ms chunk (multiple of 320 bytes per Exotel specification)
-VAD_ENERGY_THRESHOLD = 650         # RMS threshold for caller voice in 16-bit PCM during caller turn
+VAD_ENERGY_THRESHOLD = int(getattr(settings, "VAD_ENERGY_THRESHOLD", 600))         # RMS threshold for caller voice in 16-bit PCM during caller turn
 VAD_SPEECH_TRIGGER_FRAMES = 3      # ~60ms (3 * 20ms) of speech to begin buffering caller audio
-VAD_SILENCE_TRIGGER_FRAMES = 10    # 10 * 20ms = 200ms of sustained silence to trigger instant snappy turn-end
-MIN_SPEECH_BYTES = 320 * 8         # Minimum caller audio required (~160ms) to process turn
+VAD_SILENCE_TRIGGER_FRAMES = 30    # 30 * 20ms = 600ms of sustained silence for complete natural turn-end
+MIN_SPEECH_BYTES = 320 * 16        # Minimum caller audio required (~320ms) to process turn — matches STT engine
 
 # Barge-In (Interruption) configuration while AI is speaking
-# 1800 RMS triggers on deliberate vocal speech directly into the mic while rejecting line noise, mic rustle, and speaker echo
-BARGE_IN_ENERGY_THRESHOLD = 1800
-BARGE_IN_SPEECH_TRIGGER_FRAMES = 9   # ~180ms (9 * 20ms) of sustained human speech to interrupt AI playback
-BARGE_IN_IMMUNITY_SECONDS = 0.85     # 850ms protects initial filler/echo onset, preventing self-interruption from speaker echo
+# Calibrated: human speech (>=800 RMS sustained for ~80ms), rejects background hiss/line noise & acoustic echo
+ENABLE_BARGE_IN = getattr(settings, "ENABLE_BARGE_IN", True)
+BARGE_IN_ENERGY_THRESHOLD = int(getattr(settings, "BARGE_IN_ENERGY_THRESHOLD", 800))
+BARGE_IN_SPEECH_TRIGGER_FRAMES = int(getattr(settings, "BARGE_IN_SPEECH_TRIGGER_FRAMES", 4))   # ~80ms (4 * 20ms) of human speech to interrupt AI playback
+BARGE_IN_IMMUNITY_SECONDS = float(getattr(settings, "BARGE_IN_IMMUNITY_SECONDS", 0.8))        # 0.8s protects initial onset from self-echo
 
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 
@@ -67,11 +69,12 @@ def _get_http_client() -> httpx.AsyncClient:
 
 
 KEYTERMS = [
-    "Suryansh", "Aanya", "iDigitalStudies", "counselor", "admissions",
+    "Riya", "Cloud Intellect", "Salesforce", "counselor", "admissions",
     "placement", "fees", "demo class", "curriculum", "digital marketing",
     "scholarship", "internship", "EMI", "specialist", "executive",
     "master", "version", "versions", "syllabus", "modules", "certification",
-    "offline", "online", "course", "career", "duration", "batches"
+    "offline", "online", "course", "career", "duration", "batches",
+    "Salesforce", "SFDC", "SFMC", "Apex", "LWC", "Cloud Intellect", "Nagpur", "Pune"
 ]
 KEYWORDS_QUERY = "&".join([f"keywords={k}" for k in KEYTERMS])
 
@@ -136,7 +139,7 @@ async def transcribe_linear_pcm(audio_bytes: bytes, language_hint: Optional[str]
     return await transcribe_pcm(audio_bytes, sample_rate=8000, language_hint=language_hint)
 
 
-async def trigger_exotel_transfer_call(caller: str, escalation_number: str, virtual_did: str, tenant_id: str = "idigitalstudies") -> bool:
+async def trigger_exotel_transfer_call(caller: str, escalation_number: str, virtual_did: str, tenant_id: str = "cloudintellect") -> bool:
     """
     Transfers active call to human admissions counselor via Exotel Customer Connect API.
     Supports Hybrid Telephony: uses custom enterprise Exotel credentials if BYOC, else master pool.
@@ -223,47 +226,75 @@ async def websocket_exotel_stream(websocket: WebSocket):
     call_start_time: float = time.perf_counter()
     call_connect_time: float = asyncio.get_event_loop().time()
     is_speaking: bool = False
+    is_processing: bool = False
     speaking_start_time: float = 0.0
     playback_generation: int = 0
     playback_task: Optional[asyncio.Task] = None
     turn_task: Optional[asyncio.Task] = None
 
-    # VAD & Turn state
-    audio_buffer: bytearray = bytearray()
-    speech_frame_count: int = 0
-    silence_frame_count: int = 0
-    is_caller_speaking: bool = False
-    consecutive_inaudible_count: int = 0
+    # Barge-In rolling window & speech detection (~700ms audio buffer to capture first words of interruption)
+    recent_audio_frames: deque = deque(maxlen=35)
 
-    # Barge-In rolling window & speech detection (~500ms audio buffer to capture first words of interruption)
-    barge_in_frame_count: int = 0
-    recent_audio_frames: deque = deque(maxlen=25)
+    # Exotel requires outbound media messages of >= 3.2 KB (100 ms), in multiples of 320 bytes; smaller chunks
+    # "risk audio distortion" and gaps. The handler used to send 640-byte (40 ms) messages on a clock running 5%
+    # fast. Now audio is aggregated into 100 ms messages and paced in real time with a fixed lead.
+    EXOTEL_CHUNK = 3200
+    EXOTEL_LEAD_S = 0.30
+    out_buf = bytearray()
+    out_clock = {"t0": None, "n": 0}
 
-    async def send_media_msg(chunk: bytes):
-        """Direct, zero-overhead outbound telephony audio chunk sender."""
-        if not stream_id or not chunk:
-            return
+    async def _send_exotel_chunk(chunk: bytes):
         try:
-            payload = base64.b64encode(chunk).decode("utf-8")
-            media_msg = json.dumps({
+            await websocket.send_text(json.dumps({
                 "event": "media",
                 "stream_id": stream_id,
-                "media": {"payload": payload}
-            })
-            await websocket.send_text(media_msg)
+                "media": {"payload": base64.b64encode(chunk).decode("utf-8")}
+            }))
         except (WebSocketDisconnect, RuntimeError):
-            # Normal socket closure by caller
             pass
         except Exception as e:
             print(f"[ExotelStream] Error sending media chunk: {e}")
+        # Real-time pacing with a fixed lead; re-anchor after an underrun instead of bursting
+        out_clock["n"] += 1
+        now = time.perf_counter()
+        if out_clock["t0"] is None or out_clock["t0"] + (out_clock["n"] - 1) * 0.1 < now:
+            out_clock["t0"] = now - (out_clock["n"] - 1) * 0.1
+        delay = out_clock["t0"] + (out_clock["n"] - 1) * 0.1 - EXOTEL_LEAD_S - now
+        if delay > 0.001:
+            await asyncio.sleep(delay)
+
+    async def send_media_msg(chunk: bytes):
+        """Queues PCM for the caller; sends 100 ms Exotel-compliant messages as they fill."""
+        if not stream_id or not chunk:
+            return
+        out_buf.extend(chunk)
+        while len(out_buf) >= EXOTEL_CHUNK:
+            piece = bytes(out_buf[:EXOTEL_CHUNK])
+            del out_buf[:EXOTEL_CHUNK]
+            await _send_exotel_chunk(piece)
+
+    async def flush_media_msg():
+        """Sends the final partial message of a reply, padded with silence to 100 ms."""
+        if not stream_id or not out_buf:
+            return
+        piece = bytes(out_buf) + b"\x00" * (EXOTEL_CHUNK - len(out_buf))
+        out_buf.clear()
+        await _send_exotel_chunk(piece)
+
+    def reset_media_out():
+        out_buf.clear()
+        out_clock["t0"] = None
+        out_clock["n"] = 0
 
     async def clear_exotel_playback():
         """Clears Exotel playback queue immediately for instant barge-in."""
-        nonlocal is_speaking, playback_generation, playback_task, turn_task
+        nonlocal is_speaking, is_processing, playback_generation, playback_task, turn_task
         if not stream_id:
             return
         is_speaking = False
+        is_processing = False
         playback_generation += 1
+        reset_media_out()
         if playback_task and not playback_task.done():
             playback_task.cancel()
         if turn_task and not turn_task.done():
@@ -291,27 +322,13 @@ async def websocket_exotel_stream(websocket: WebSocket):
         is_speaking = True
 
         chunks = chunk_pcm_audio(pcm_bytes, chunk_size=OUTBOUND_CHUNK_BYTES)
-        chunk_idx = 0
-        pacing_start = time.perf_counter()
-        pacing_base = 0
-
         try:
             for chunk in chunks:
                 if gen_id != playback_generation:
                     break
-
-                chunk_idx += 1
-                await send_media_msg(chunk)
-
-                # Carrier Jitter Buffer Priming (First 2 chunks burst @ 1ms)
-                if chunk_idx <= 2:
-                    await asyncio.sleep(0.001)
-                    pacing_start = time.perf_counter()
-                    pacing_base = chunk_idx
-                else:
-                    target_t = pacing_start + ((chunk_idx - pacing_base) * 0.038)
-                    sleep_dur = max(0.001, target_t - time.perf_counter())
-                    await asyncio.sleep(sleep_dur)
+                await send_media_msg(chunk)  # aggregates + paces
+            if gen_id == playback_generation:
+                await flush_media_msg()
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -344,35 +361,16 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 else:
                     sess_data["tts_billable_characters"] = sess_data.get("tts_billable_characters", 0) + len(clean_text)
                 SESSIONS[call_id] = sess_data
-            chunk_count = 0
-            pacing_start = time.perf_counter()
-            pacing_base = 0
             async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang):
                 if current_gen != playback_generation:
                     break
-                chunk_count += 1
-                await send_media_msg(chunk)
-
-                # Carrier Jitter Buffer Priming (First 2 chunks burst @ 1ms)
-                if chunk_count <= 2:
-                    await asyncio.sleep(0.001)
-                    pacing_start = time.perf_counter()
-                    pacing_base = chunk_count
-                else:
-                    target_t = pacing_start + ((chunk_count - pacing_base) * 0.038)
-                    sleep_dur = max(0.001, target_t - time.perf_counter())
-                    await asyncio.sleep(sleep_dur)
-
-            with open("/tmp/exotel_debug.log", "a") as f:
-                f.write(f"[SPEAK_TEXT FINISHED] text='{text[:60]}...'\n")
-            print("[ExotelStream] Finished streaming PCM chunks.")
+                await send_media_msg(chunk)  # aggregates into 100 ms messages + real-time pacing
+            if current_gen == playback_generation:
+                await flush_media_msg()
+                await asyncio.sleep(EXOTEL_LEAD_S)  # let the queued lead play out before listening again
         except asyncio.CancelledError:
-            with open("/tmp/exotel_debug.log", "a") as f:
-                f.write(f"[SPEAK_TEXT CANCELLED] Barge-in cancelled speak_text (gen={current_gen})\n")
             print(f"[ExotelStream] speak_text cancelled by barge-in (gen={current_gen})")
         except Exception as e:
-            with open("/tmp/exotel_debug.log", "a") as f:
-                f.write(f"[SPEAK_TEXT ERROR] Error: {e}\n{traceback.format_exc()}\n")
             print(f"[ExotelStream] Error in speak_text: {e}")
             traceback.print_exc()
         finally:
@@ -443,11 +441,11 @@ async def websocket_exotel_stream(websocket: WebSocket):
         - Chronologically ordered sentence audio queues (zero interleaving)
         - Monotonic drift-compensated Exotel WebSocket clock pacing with 2-chunk initial jitter buffer burst
         """
-        nonlocal playback_generation, playback_task, is_speaking, agent, speaking_start_time
+        nonlocal playback_generation, playback_task, is_speaking, is_processing, agent, speaking_start_time
         playback_generation += 1
         current_gen = playback_generation
-        is_speaking = True
-        speaking_start_time = asyncio.get_event_loop().time()
+        is_speaking = False
+        is_processing = True
 
         if not agent:
             agent = VoiceAgent(call_id=call_id, tenant_id=tenant_id, caller_number=caller_phone, agent_id=agent_id)
@@ -485,9 +483,16 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 await filler_queue.put((None, None, False, False, ""))
                 await sentence_master_queue.put(filler_queue)
 
-        async def _synthesize_sentence_worker(s_index: int, s_text: str, s_final: bool, s_esc: bool, s_esc_num: str, s_queue: asyncio.Queue):
+        async def _synthesize_sentence_worker(s_index: int, s_text: str, s_final: bool, s_esc: bool, s_esc_num: str, s_queue: asyncio.Queue,
+                                              prev_started: Optional[asyncio.Event] = None, my_started: Optional[asyncio.Event] = None):
             """Synthesizes a single sentence in the background and pushes chunks to its private queue."""
             try:
+                # Wait until the previous sentence is producing audio so sentence 1 never competes for the TTS provider
+                if prev_started is not None:
+                    try:
+                        await asyncio.wait_for(prev_started.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
                 if current_gen != playback_generation:
                     return
                 clean_s = clean_text_for_speech(s_text)
@@ -511,6 +516,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
                     if chunk_idx == 0:
                         synth_ttfb_ms = (time.perf_counter() - t_synth_start) * 1000.0
                         CallMonitor.tts_sentence(s_index, synth_ttfb_ms)
+                        if my_started is not None:
+                            my_started.set()
                     await s_queue.put(("chunk", chunk, False, False, ""))
                     chunk_idx += 1
 
@@ -524,6 +531,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 if s_esc and current_gen == playback_generation:
                     await s_queue.put(("sentence_end", None, s_final, True, s_esc_num))
             finally:
+                if my_started is not None:
+                    my_started.set()
                 await s_queue.put((None, None, False, False, ""))
 
         async def producer():
@@ -531,6 +540,7 @@ async def websocket_exotel_stream(websocket: WebSocket):
             active_agent = agent
             if not active_agent:
                 return
+            prev_started: Optional[asyncio.Event] = None
             try:
                 # Iterate asynchronously over LLM stream
                 async for item in active_agent.stream_turn(caller_text, has_filler=has_filler):
@@ -548,9 +558,12 @@ async def websocket_exotel_stream(websocket: WebSocket):
                     await sentence_master_queue.put(sent_queue)
 
                     # Launch background synthesis immediately in parallel
+                    my_started = asyncio.Event()
                     worker_task = asyncio.create_task(
-                        _synthesize_sentence_worker(sentence_count, sentence, is_final, escalate, esc_num, sent_queue)
+                        _synthesize_sentence_worker(sentence_count, sentence, is_final, escalate, esc_num, sent_queue,
+                                                    prev_started=prev_started, my_started=my_started)
                     )
+                    prev_started = my_started
                     tts_workers.append(worker_task)
 
                 # Await all background synthesis tasks to complete
@@ -600,14 +613,14 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 await sentence_master_queue.put(None)
 
         async def consumer():
-            nonlocal is_speaking
+            # is_processing / speaking_start_time must be nonlocal: they were silently local here, so the handler's
+            # is_processing stayed True after turn 1 and normal-volume callers were no longer heard.
+            nonlocal is_speaking, is_processing, speaking_start_time
             should_hangup = False
             should_escalate_transfer = False
             target_esc_num = ""
             first_chunk_delivered = False
             chunk_idx = 0
-            pacing_start = time.perf_counter()
-            pacing_base = 0
 
             try:
                 while True:
@@ -638,17 +651,11 @@ async def websocket_exotel_stream(websocket: WebSocket):
                                     is_cache_hit=False
                                 )
 
-                            await send_media_msg(chunk_bytes)
-
-                            # Carrier Jitter Buffer Priming (First 2 chunks burst @ 1ms)
-                            if chunk_idx <= 2:
-                                await asyncio.sleep(0.001)
-                                pacing_start = time.perf_counter()
-                                pacing_base = chunk_idx
-                            else:
-                                target_t = pacing_start + ((chunk_idx - pacing_base) * 0.038)
-                                sleep_dur = max(0.001, target_t - time.perf_counter())
-                                await asyncio.sleep(sleep_dur)
+                            if chunk_idx == 1 and not is_speaking:
+                                is_speaking = True
+                                is_processing = False
+                                speaking_start_time = asyncio.get_event_loop().time()
+                            await send_media_msg(chunk_bytes)  # aggregates + paces
 
                         elif kind == "sentence_end" and current_gen == playback_generation:
                             if escalate and esc_num:
@@ -676,7 +683,14 @@ async def websocket_exotel_stream(websocket: WebSocket):
 
                             if is_final:
                                 should_hangup = True
+                            elif not should_escalate_transfer and chunk_idx > 0:
+                                # Natural inter-sentence conversational breathing pause (~200ms)
+                                if current_gen == playback_generation:
+                                    await send_media_msg(b"\x00" * 6400)
 
+                if current_gen == playback_generation:
+                    await flush_media_msg()
+                    await asyncio.sleep(EXOTEL_LEAD_S)  # queued lead plays out before we switch to listening
             except asyncio.CancelledError:
                 pass
             except Exception as e:
@@ -705,6 +719,7 @@ async def websocket_exotel_stream(websocket: WebSocket):
                         print(f"[ExotelStream] Error closing websocket on hangup: {ce}")
                 elif current_gen == playback_generation:
                     is_speaking = False
+                is_processing = False
 
         async def _run_stream_playback():
             await asyncio.gather(producer(), consumer())
@@ -719,6 +734,82 @@ async def websocket_exotel_stream(websocket: WebSocket):
             for w in tts_workers:
                 if not w.done():
                     w.cancel()
+
+    # ---------------- Turn taking (shared module) ----------------
+    detector = TurnDetector()
+    barge_in = BargeInDetector(trigger_ms=BARGE_IN_SPEECH_TRIGGER_FRAMES * 20)  # setting is in 20 ms frames
+    thinking_barge_in = BargeInDetector(trigger_ms=160)
+    unclear_policy = UnclearAudioPolicy()
+    pending_turn_audio: bytes = b""
+
+    async def _stt_for_turn(audio: bytes, dictating: bool):
+        lang_hint = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+        return await transcribe_pcm(audio, sample_rate=8000, language_hint=lang_hint, is_dictating=dictating)
+
+    speculative = SpeculativeTranscriber(_stt_for_turn)
+
+    async def handle_end_of_turn(audio: bytes, speculation_valid: bool, dictating: bool, eot_perf: float):
+        """Runs as a task so the media loop keeps reading audio (STT used to be awaited inline)."""
+        nonlocal is_processing, pending_turn_audio, call_turn_idx, agent, playback_task
+        t_stt_0 = time.perf_counter()
+        user_text, detected_lang = await speculative.finalize(audio, speculation_valid, dictating)
+        stt_elapsed_ms = (time.perf_counter() - t_stt_0) * 1000.0
+        audio_ms = len(audio) // 16
+        if call_id in SESSIONS:
+            sess_data = SESSIONS[call_id]
+            sess_data["stt_audio_seconds"] = sess_data.get("stt_audio_seconds", 0.0) + audio_ms / 1000.0
+            if user_text:
+                sess_data["stt_characters"] = sess_data.get("stt_characters", 0) + len(user_text)
+            SESSIONS[call_id] = sess_data
+
+        if not user_text or len(user_text.strip()) <= 1:
+            pending_turn_audio = b""
+            active_lang = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+            from app.core.tenant_service import get_tenant_escalation_target
+            esc_num, _ = get_tenant_escalation_target(tenant_id)
+            action = unclear_policy.on_unclear(audio_ms, can_escalate=bool(esc_num))
+            print(f"[ExotelStream] Unclear caller audio ({audio_ms}ms) -> {action}")
+            is_processing = False
+            from app.core.tts_engine import get_inaudible_prompt_message, get_still_unclear_message, get_graceful_transfer_message
+            if action == "reprompt":
+                await speak_text(get_inaudible_prompt_message(active_lang))
+            elif action == "reprompt_again":
+                await speak_text(get_still_unclear_message(active_lang))
+            elif action == "escalate":
+                await speak_text(get_graceful_transfer_message(active_lang), escalate=True, esc_num=esc_num)
+            return
+
+        unclear_policy.on_clear()
+        pending_turn_audio = b""
+        call_turn_idx += 1
+        CallMonitor.stt_result(call_turn_idx, user_text, stt_elapsed_ms)
+
+        if not agent:
+            agent = VoiceAgent(call_id=call_id, tenant_id=tenant_id, caller_number=caller_phone, agent_id=agent_id)
+        if agent and getattr(agent, "session", None):
+            from app.core.voice_agent import detect_language_switch_intent
+            switch_intent = detect_language_switch_intent(user_text, tenant_id=agent.tenant_id, config=agent.config)
+            if switch_intent:
+                agent.session["language"] = switch_intent[0]
+            elif detected_lang:
+                neutral_words = {"hello", "hi", "hey", "ok", "okay", "yes", "yeah", "yep", "hmm", "haan", "ji"}
+                if not (user_text.lower().strip(" .!?") in neutral_words and agent.session.get("language")):
+                    agent.session["language"] = detected_lang
+            elif not agent.session.get("language"):
+                agent.session["language"] = "en-IN"
+
+        filler_info = None
+        if should_use_filler(user_text, getattr(agent, "session", None)):
+            filler_info = get_conversational_filler(user_text, getattr(agent, "session", None))
+        CallMonitor.filler_event(bool(filler_info), filler_info[0] if filler_info else None, len(filler_info[1]) if filler_info else 0)
+
+        await stream_and_play_turn(
+            user_text,
+            turn_start_time=eot_perf,
+            stt_ms=stt_elapsed_ms,
+            filler_info=filler_info,
+            turn_idx=call_turn_idx,
+        )
 
     max_call_sec: float = float(settings.MAX_CALL_DURATION_SECONDS)
 
@@ -805,10 +896,10 @@ async def websocket_exotel_stream(websocket: WebSocket):
 
                 # Financial Guardrail: Verify prepaid wallet balance before processing call
                 from app.services.tenant.tenant_service import check_tenant_wallet_balance
-                bal_ok, curr_bal, bal_msg = check_tenant_wallet_balance(tenant_id, min_required=10.0)
+                bal_ok, curr_bal, bal_msg = await asyncio.to_thread(check_tenant_wallet_balance, tenant_id, 10.0)
                 if not bal_ok:
                     print(f"[ExotelStream] 🛑 Inbound call rejected for {tenant_id}: {bal_msg}")
-                    rejection_msg = "Kshama kijiye, is line par baat karne ke liye paryapt credit uplabdh nahi hai. Kripya apne administrator se sampark karein."
+                    rejection_msg = "Sorry, this line isn't able to take calls right now. Please try again a little later. Thank you!"
                     playback_task = asyncio.create_task(speak_text(rejection_msg, is_final=True))
                     break
 
@@ -816,7 +907,10 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 max_call_sec = min(float(settings.MAX_CALL_DURATION_SECONDS), max(60.0, (curr_bal / 5.0) * 60.0))
 
                 try:
-                    agent = VoiceAgent(call_id=call_id, tenant_id=tenant_id, caller_number=caller_phone, agent_id=agent_id)
+                    # DB-backed setup runs in a worker thread: on the event loop it stalled every live call's audio.
+                    agent = await asyncio.to_thread(VoiceAgent, call_id=call_id, tenant_id=tenant_id, caller_number=caller_phone, agent_id=agent_id)
+                    from app.core import rag_engine
+                    await asyncio.to_thread(rag_engine.get_tenant_knowledge_text, tenant_id)
                     greeting = agent.get_greeting()
                 except Exception as ge:
                     print(f"[ExotelStream] Error initializing agent or greeting: {ge}")
@@ -840,163 +934,63 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 if not raw_bytes:
                     continue
 
-                # Voice Activity Detection (VAD) on 16-bit PCM
                 energy = pcm_rms(raw_bytes, 2)
+                now_t = asyncio.get_event_loop().time()
 
-                # -----------------------------------------------------------------
-                # A. BARGE-IN INTERRUPTION DETECTION (When AI is speaking / playing audio)
-                # -----------------------------------------------------------------
+                # A. Caller talks over the agent (barge-in)
                 if is_speaking:
-                    recent_audio_frames.append(raw_bytes)
-                    turn_speech_elapsed = asyncio.get_event_loop().time() - speaking_start_time
-                    call_elapsed = asyncio.get_event_loop().time() - call_connect_time
-                    can_barge_in = (call_elapsed > 1.2) and (turn_speech_elapsed > BARGE_IN_IMMUNITY_SECONDS)
-
-                    if can_barge_in and energy >= BARGE_IN_ENERGY_THRESHOLD:
-                        barge_in_frame_count += 1
-                        if barge_in_frame_count >= BARGE_IN_SPEECH_TRIGGER_FRAMES:
-                            CallMonitor.barge_in(call_id, energy, BARGE_IN_ENERGY_THRESHOLD)
-                            # 1. Clear Exotel audio buffer and cancel ongoing playback tasks
-                            await clear_exotel_playback()
-
-                            # 2. Switch state immediately to caller speaking
-                            is_caller_speaking = True
-                            speech_frame_count = barge_in_frame_count
-                            silence_frame_count = 0
-                            barge_in_frame_count = 0
-
-                            # 3. Pre-seed audio_buffer with the initial speech frames captured in rolling window
-                            audio_buffer.clear()
-                            for chunk in recent_audio_frames:
-                                audio_buffer.extend(chunk)
-                            recent_audio_frames.clear()
-                    else:
-                        # Smooth decay: allow natural syllable micro-pauses without instantly wiping out the counter
-                        if barge_in_frame_count > 0:
-                            barge_in_frame_count = max(0, barge_in_frame_count - 1)
-
-                    # While agent is speaking and barge-in hasn't triggered, skip further processing
-                    if is_speaking:
+                    if not ENABLE_BARGE_IN:
                         continue
-
-                # -----------------------------------------------------------------
-                # B. CALLER TURN VOICE ACTIVITY DETECTION (VAD)
-                # -----------------------------------------------------------------
-                barge_in_frame_count = 0
-                recent_audio_frames.append(raw_bytes)
-
-                if energy >= VAD_ENERGY_THRESHOLD:
-                    speech_frame_count += 1
-                    silence_frame_count = 0
-
-                    if not is_caller_speaking and speech_frame_count >= VAD_SPEECH_TRIGGER_FRAMES:
-                        is_caller_speaking = True
-                        # Prepend recent frames before trigger so the first syllable is not clipped
-                        if not audio_buffer and recent_audio_frames:
-                            for chunk in list(recent_audio_frames)[:-1]:
-                                audio_buffer.extend(chunk)
-                else:
-                    silence_frame_count += 1
-                    if silence_frame_count > 2:
-                        speech_frame_count = 0
-
-                # -----------------------------------------------------------------
-                # C. BUFFER AUDIO WHEN CALLER SPEAKS
-                # -----------------------------------------------------------------
-                if is_caller_speaking:
-                    audio_buffer.extend(raw_bytes)
-
-                    # D. TURN-END DETECTION (Caller paused/stopped speaking)
-                    # Adaptive Silence Threshold: allow 1.4s (70 frames) of breathing room when dictating email/phone
-                    sess_check = SESSIONS.get(call_id, {})
-                    b_ctx = sess_check.get("brochure_context", {})
-                    is_dictating = bool(b_ctx.get("active") and b_ctx.get("step") in ("ask_email", "ask_whatsapp_number"))
-                    effective_silence_frames = 70 if is_dictating else VAD_SILENCE_TRIGGER_FRAMES
-
-                    if silence_frame_count >= effective_silence_frames and len(audio_buffer) >= MIN_SPEECH_BYTES:
-                        is_caller_speaking = False
-                        speech_frame_count = 0
-                        silence_frame_count = 0
-
-                        caller_audio = bytes(audio_buffer)
-                        audio_buffer.clear()
+                    recent_audio_frames.append(raw_bytes)
+                    barge_thresh = max(BARGE_IN_ENERGY_THRESHOLD, detector.threshold + 200)
+                    can_barge_in = (now_t - call_connect_time > 1.2) and (now_t - speaking_start_time > BARGE_IN_IMMUNITY_SECONDS)
+                    if barge_in.feed(len(raw_bytes), energy, barge_thresh, enabled=can_barge_in):
+                        print(f"[ExotelStream] >>> BARGE-IN (energy={energy} >= {barge_thresh}). Halting speech...")
+                        CallMonitor.barge_in(call_id, energy, barge_thresh)
+                        await clear_exotel_playback()
+                        speculative.invalidate()
+                        # ~200 ms before the trigger so the first syllable isn't clipped
+                        detector.start_from_frames(_tail_frames(recent_audio_frames, 200))
                         recent_audio_frames.clear()
+                    continue
 
-                        is_speaking = True  # Prevent incoming packets from triggering VAD while processing & synthesizing
+                # B. Caller keeps talking while the agent is still thinking: merge untranscribed audio into a new turn
+                if is_processing:
+                    recent_audio_frames.append(raw_bytes)
+                    if thinking_barge_in.feed(len(raw_bytes), energy, detector.threshold, enabled=ENABLE_BARGE_IN):
+                        prefix = pending_turn_audio
+                        print(f"[ExotelStream] >>> Caller continued speaking while agent was thinking (merge {len(prefix) // 16}ms of earlier audio)")
+                        await clear_exotel_playback()
+                        speculative.invalidate()
+                        detector.start_from_frames(_tail_frames(recent_audio_frames, 200), prefix_audio=prefix)
+                        pending_turn_audio = b""
+                        recent_audio_frames.clear()
+                    continue
 
-                        turn_start_time = time.perf_counter()
-                        t_stt_0 = time.perf_counter()
-                        lang_hint = agent.session.get("language", "en-IN") if agent and hasattr(agent, "session") and agent.session else "en-IN"
-                        user_text, detected_lang = await transcribe_linear_pcm(caller_audio, language_hint=lang_hint)
-                        stt_elapsed_ms = (time.perf_counter() - t_stt_0) * 1000.0
-                        if call_id in SESSIONS:
-                            audio_dur = round(len(caller_audio) / 16000.0, 2)
-                            SESSIONS[call_id]["stt_audio_seconds"] = SESSIONS[call_id].get("stt_audio_seconds", 0.0) + audio_dur
-                            if user_text:
-                                SESSIONS[call_id]["stt_characters"] = SESSIONS[call_id].get("stt_characters", 0) + len(user_text)
+                # C. Caller has the floor: VAD with adaptive noise floor + speculative STT
+                barge_in.reset()
+                thinking_barge_in.reset()
+                recent_audio_frames.append(raw_bytes)
+                sess_check = SESSIONS.get(call_id, {}) or {}
+                b_ctx = sess_check.get("brochure_context", {}) or {}
+                is_dictating = bool(b_ctx.get("active") and b_ctx.get("step") in ("ask_email", "ask_whatsapp_number"))
 
-                        if not user_text or len(user_text.strip()) <= 1:
-                            consecutive_inaudible_count += 1
-                            active_lang = agent.session.get("language", "hi-IN") if agent and hasattr(agent, "session") else "hi-IN"
-                            if consecutive_inaudible_count == 1:
-                                from app.core.tts_engine import get_inaudible_prompt_message
-                                prompt_text = get_inaudible_prompt_message(active_lang)
-                                playback_task = asyncio.create_task(speak_text(prompt_text))
-                            elif consecutive_inaudible_count >= 2:
-                                from app.core.tts_engine import get_graceful_transfer_message
-                                from app.core.tenant_service import get_tenant_escalation_target
-                                esc_num, _ = get_tenant_escalation_target(tenant_id)
-                                transfer_msg = get_graceful_transfer_message(active_lang)
-                                playback_task = asyncio.create_task(speak_text(transfer_msg, escalate=True, esc_num=esc_num))
-                            else:
-                                is_speaking = False
-                            continue
-
-                        consecutive_inaudible_count = 0
-
-                        call_turn_idx += 1
-                        CallMonitor.stt_result(call_turn_idx, user_text, stt_elapsed_ms)
-
-                        if not agent:
-                            agent = VoiceAgent(call_id=call_id, tenant_id=tenant_id, caller_number=caller_phone, agent_id=agent_id)
-
-                        if agent and hasattr(agent, "session") and agent.session:
-                            from app.core.voice_agent import detect_language_switch_intent
-                            switch_intent = detect_language_switch_intent(user_text, tenant_id=agent.tenant_id, config=agent.config)
-                            if switch_intent:
-                                agent.session["language"] = switch_intent[0]
-                            elif any(k in user_text.lower() for k in ["speak in english", "speak english", "in english", "english please", "switch to english"]):
-                                agent.session["language"] = "en-IN"
-                            elif detected_lang:
-                                neutral_words = {"hello", "hi", "hey", "ok", "okay", "yes", "yeah", "yep", "hmm"}
-                                if user_text.lower().strip() in neutral_words and agent.session.get("language"):
-                                    pass
-                                else:
-                                    agent.session["language"] = detected_lang
-                            elif not agent.session.get("language"):
-                                agent.session["language"] = detected_lang or "en-IN"
-
-                        # Check if caller utterance warrants an immediate conversational filler (0ms perceived latency)
-                        filler_info = None
-                        if should_use_filler(user_text, getattr(agent, "session", None)):
-                            filler_info = get_conversational_filler(user_text, getattr(agent, "session", None))
-
-                        CallMonitor.filler_event(
-                            bool(filler_info),
-                            filler_info[0] if filler_info else None,
-                            len(filler_info[1]) if filler_info else 0
-                        )
-
-                        # Process Turn with real-time token streaming + parallel TTS synthesis + instant filler
-                        turn_task = asyncio.create_task(
-                            stream_and_play_turn(
-                                user_text,
-                                turn_start_time=turn_start_time,
-                                stt_ms=stt_elapsed_ms,
-                                filler_info=filler_info,
-                                turn_idx=call_turn_idx
-                            )
-                        )
+                ev = detector.feed(raw_bytes, energy, dictating=is_dictating)
+                if ev is None or ev.kind == "speech_start":
+                    continue
+                if ev.kind == "speculate":
+                    speculative.speculate(ev.audio, is_dictating)
+                elif ev.kind in ("resumed", "discard"):
+                    speculative.invalidate()
+                elif ev.kind == "end":
+                    if turn_task and not turn_task.done():
+                        turn_task.cancel()
+                    is_processing = True
+                    pending_turn_audio = ev.audio
+                    recent_audio_frames.clear()
+                    turn_task = asyncio.create_task(
+                        handle_end_of_turn(ev.audio, ev.speculation_valid, is_dictating, time.perf_counter())
+                    )
 
             # 3. DTMF EVENT
             elif event == "dtmf":
@@ -1039,7 +1033,5 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 CallMonitor.call_ended(call_id, dur, outcome, is_transferred, esc_num=sess.get("escalation_number", ""))
             except Exception as me:
                 print(f"[ExotelStream] Error in CallMonitor.call_ended: {me}")
-            try:
-                generate_executive_summary(call_id, outcome=outcome)
-            except Exception as se:
-                print(f"[ExotelStream] Error generating executive summary: {se}")
+            # The summary is generated once by log_call_end (in a background thread). It used to also run here,
+            # synchronously, freezing every live call's audio and doubling LLM usage per call.

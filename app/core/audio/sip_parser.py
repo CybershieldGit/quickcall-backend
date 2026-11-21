@@ -419,7 +419,8 @@ def create_invite_request(
     cseq: int = 1,
     from_tag: Optional[str] = None,
     auth_header: Optional[str] = None,
-    route: Optional[str] = None
+    route: Optional[str] = None,
+    ws_instance: Optional[str] = None
 ) -> Tuple[str, str, str]:
     """
     Builds a SIP INVITE request for dialing an external number over WebRTC Asterisk WebSocket.
@@ -428,7 +429,7 @@ def create_invite_request(
     call_id = call_id or f"{uuid.uuid4().hex}@{domain}"
     from_tag = from_tag or uuid.uuid4().hex[:8]
     branch = f"z9hG4bK{uuid.uuid4().hex[:10]}"
-    ws_instance = uuid.uuid4().hex
+    ws_instance = ws_instance or uuid.uuid4().hex[:12]
 
     request_uri = f"sip:{to_number}@{domain}"
     from_uri = f"<sip:{from_user}@{domain}>;tag={from_tag}"

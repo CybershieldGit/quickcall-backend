@@ -2,6 +2,7 @@
 from app.services.knowledge.rag_engine import (
     get_tenant_knowledge_text,
     search_knowledge,
+    rerank_chunks,
     embed_text,
 )
 from app.services.knowledge.pdf_processor import (
@@ -17,6 +18,7 @@ from app.services.knowledge.semantic_cache import (
 __all__ = [
     "get_tenant_knowledge_text",
     "search_knowledge",
+    "rerank_chunks",
     "embed_text",
     "extract_text_from_pdf",
     "chunk_business_knowledge",

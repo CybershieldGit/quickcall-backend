@@ -169,3 +169,54 @@ class BillingTransaction(Base):
     owner_net_profit = Column(Float, default=0.0)# INR net platform profit
     notes = Column(String(255), nullable=True)
     timestamp = Column(DateTime, default=datetime.utcnow)
+
+
+class CrmCallRequest(Base):
+    """A call requested by a client's CRM via the CRM webhook; dialed by the CRM call worker."""
+    __tablename__ = "crm_call_requests"
+
+    request_id = Column(String(64), primary_key=True, default=lambda: f"crm_{uuid.uuid4().hex[:16]}", index=True)
+    tenant_id = Column(String(64), ForeignKey("tenants.tenant_id"), nullable=False, index=True)
+    external_id = Column(String(128), nullable=True, index=True)   # lead/record id in the client's CRM
+    phone = Column(String(32), nullable=False, index=True)
+    lead_name = Column(String(255), nullable=True)
+    lead_context = Column(JSONB, default=dict)                      # name, email, interest, notes, extra CRM fields
+    agent_id = Column(String(64), nullable=True)
+    status = Column(String(32), default="queued", index=True)      # queued|dialing|in_progress|completed|no_answer|failed|cancelled
+    attempts = Column(Integer, default=0)
+    max_attempts = Column(Integer, default=3)
+    next_attempt_at = Column(DateTime, default=datetime.utcnow, index=True)
+    call_id = Column(String(64), nullable=True, index=True)
+    last_error = Column(String(500), nullable=True)
+    result = Column(JSONB, nullable=True)
+    callback_status = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TenantEntitlement(Base):
+    """Per-client plan + admin overrides for limits and features. No row = legacy (unlimited, pre-plans behaviour)."""
+    __tablename__ = "tenant_entitlements"
+
+    tenant_id = Column(String(64), ForeignKey("tenants.tenant_id"), primary_key=True, index=True)
+    plan = Column(String(32), nullable=False, default="starter")
+    limits = Column(JSONB, default=dict)      # overrides, e.g. {"max_agents": 5}; null value = unlimited
+    features = Column(JSONB, default=dict)    # overrides, e.g. {"crm_webhook": true}
+    notes = Column(Text, nullable=True)
+    updated_by = Column(String(255), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class FeatureRequest(Base):
+    """A client asking the platform admin to enable a feature or raise a limit."""
+    __tablename__ = "feature_requests"
+
+    request_id = Column(String(64), primary_key=True, default=lambda: f"fr_{uuid.uuid4().hex[:12]}", index=True)
+    tenant_id = Column(String(64), ForeignKey("tenants.tenant_id"), nullable=False, index=True)
+    feature = Column(String(64), nullable=False)       # feature key or limit key
+    requested_value = Column(String(64), nullable=True)  # for limits, e.g. "5"
+    note = Column(Text, nullable=True)
+    status = Column(String(16), default="pending", index=True)  # pending | approved | rejected
+    decided_by = Column(String(255), nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

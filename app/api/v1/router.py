@@ -9,6 +9,8 @@ from app.api.v1.chat import chat_router, whatsapp_webhook
 from app.api.v1.portals import tenant_portal, admin_portal, reseller_portal
 from app.api.v1.analytics import analytics
 from app.api.v1.simulator import simulator
+from app.api.v1.integrations import crm_router
+from app.api.v1.portals import entitlements_router
 
 api_router = APIRouter()
 
@@ -23,6 +25,9 @@ api_router.include_router(chat_router.router)
 api_router.include_router(whatsapp_webhook.router)
 
 # 3. Management & Partner Portals
+# (plan/feature routes first so their fixed paths win over the portals' parameterised ones)
+api_router.include_router(entitlements_router.admin_router)
+api_router.include_router(entitlements_router.tenant_router)
 api_router.include_router(tenant_portal.router)
 api_router.include_router(admin_portal.router)
 api_router.include_router(reseller_portal.router)
@@ -32,3 +37,6 @@ api_router.include_router(analytics.router)
 
 # 5. Testing Simulator Sandbox
 api_router.include_router(simulator.router)
+
+# 6. CRM integration (lead webhook -> AI call -> result callback)
+api_router.include_router(crm_router.router)

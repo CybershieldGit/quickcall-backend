@@ -50,7 +50,7 @@ def _clean_phone_number(raw: str) -> str:
             cleaned = "+" + cleaned
     return cleaned
 
-def trigger_exotel_outbound_call(target_number: str, tenant_id: str = "idigitalstudies", caller_id: Optional[str] = None) -> Dict[str, Any]:
+def trigger_exotel_outbound_call(target_number: str, tenant_id: str = "cloudintellect", caller_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Triggers an outbound call to the target phone number using Exotel REST API.
     Connects the caller to the Voicebot flow for full-duplex conversational AI.
@@ -131,6 +131,10 @@ async def make_outbound_call(
 
     tenant_id = resolve_tenant_scope(auth, req.tenant_id)
     enforce_rate_limit(f"outbound_call:{tenant_id}", limit=30, window_seconds=3600)
+    if not auth.get("is_admin"):
+        from app.services.tenant import entitlements as ent
+        ent.require_feature(tenant_id, "outbound_calls")
+        ent.require_capacity(tenant_id, "max_outbound_calls_per_day", await asyncio.to_thread(ent.count, tenant_id, "max_outbound_calls_per_day"))
 
     # Pre-call financial check: Ensure tenant has minimum credit balance
     from app.services.tenant.tenant_service import check_tenant_wallet_balance
@@ -144,6 +148,13 @@ async def make_outbound_call(
     from app.core.audio.sip_client import get_asterisk_sip_client
     tenant_did = get_tenant_did(tenant_id, vendor="rpdigital") or settings.RPDIGITAL_DID_NUMBER or "+917935486072"
     sip_client = get_asterisk_sip_client(tenant_did)
+
+    # If Asterisk SIP client is running but actively handshaking registration, give it up to 3.5s grace window
+    if sip_client.is_running and not sip_client.is_registered:
+        for _ in range(7):
+            await asyncio.sleep(0.5)
+            if sip_client.is_registered:
+                break
 
     # 1. Primary: If RP Digital Asterisk SIP client is registered, dispatch via Asterisk WebRTC
     if sip_client.is_registered and sip_client.is_running:
@@ -160,7 +171,14 @@ async def make_outbound_call(
         except Exception as e:
             print(f"[Outbound] Asterisk dispatch error: {e}, checking Exotel fallback...")
 
-    # 2. Fallback / BYOC: If Exotel credentials exist, dispatch via Exotel Voicebot API
+    # 2. Exotel fallback: OFF unless explicitly enabled. RP Digital is the production carrier; silently placing the
+    # call through Exotel whenever the SIP client wasn't registered hid the real problem.
+    if not settings.ENABLE_EXOTEL_FALLBACK:
+        raise HTTPException(
+            status_code=503,
+            detail=(f"RP Digital line is not available (SIP client registered={sip_client.is_registered}, "
+                    f"running={sip_client.is_running}). Check /sip/status; the call was not placed."),
+        )
     if settings.EXOTEL_ACCOUNT_SID and settings.EXOTEL_API_KEY and settings.EXOTEL_API_TOKEN:
         try:
             tenant_did = get_tenant_did(tenant_id, vendor="exotel") or settings.EXOTEL_CALLER_ID
@@ -212,7 +230,7 @@ async def get_active_calls(
         active_list.append({
             "call_id": cid,
             "caller_number": sess.get("caller_phone") or sess.get("caller_number") or "Active Caller",
-            "agent_name": sess.get("advisor_name") or "Aanya",
+            "agent_name": sess.get("advisor_name") or sess.get("config", {}).get("business_rules", {}).get("agent_name") or "Riya",
             "direction": sess.get("direction", "inbound"),
             "duration_seconds": dur,
             "billable_minutes": round(dur / 60.0, 2),

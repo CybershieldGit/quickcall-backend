@@ -15,14 +15,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Set working directory
 WORKDIR /app
 
-# Copy requirements and install dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install the exact, tested dependency versions (requirements.txt only has lower bounds, so a rebuild could pull
+# a breaking release of websockets / groq / aiortc / av into production)
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
 
 # Pre-cache HuggingFace SentenceTransformer model weights at build time (prevents startup timeouts)
 # into a shared, world-readable cache so the unprivileged runtime user can load them
 ENV HF_HOME=/opt/hf-cache
-RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+RUN python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; SentenceTransformer('all-MiniLM-L6-v2'); CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')"
 
 # Copy application files
 COPY app/ ./app/

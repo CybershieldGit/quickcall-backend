@@ -8,7 +8,8 @@ import re
 import struct
 import base64
 import asyncio
-from typing import Optional, List
+from typing import Optional, List, Dict, Tuple
+import time
 import json
 import httpx
 import edge_tts
@@ -35,20 +36,38 @@ def _get_http_client() -> httpx.AsyncClient:
     return _HTTP_CLIENT
 
 
+def _sarvam_voice_params() -> dict:
+    """Delivery controls for Sarvam bulbul. v3 supports pace (0.5-2.0) and temperature (expressiveness, 0.01-1.0);
+    pitch/loudness are v2-only. Without temperature the voice fell back to a flat default delivery."""
+    params = {"pace": getattr(settings, "SARVAM_PACE", 1.1)}
+    temperature = getattr(settings, "SARVAM_TEMPERATURE", None)
+    if temperature is not None and "v3" in getattr(settings, "SARVAM_MODEL", "bulbul:v3"):
+        params["temperature"] = temperature
+    return params
+
+
 def get_graceful_transfer_message(language: Optional[str] = None) -> str:
     """Returns a natural, reassuring message informing the caller that they are being transferred due to a connection issue."""
     lang = (language or "hi-IN").lower()
     if lang.startswith("en"):
-        return "I'm sorry, I'm having trouble connecting right now. Let me transfer you directly to our counselor. Please stay on the line."
-    return "Kshama kijiye, mujhe connect karne mein samasya aa rahi hai. Main aapki call turant counselor ko transfer kar rahi hoon, kripya line par bane rahiye."
+        return "I'm so sorry, my line's acting up a little. Let me put you straight through to one of our counselors, just stay on the line."
+    return "Sorry, mere side thoda connection issue aa raha hai. Main aapko abhi hamare counselor se connect kar rahi hoon, bas line par rahiye."
 
 
 def get_inaudible_prompt_message(language: Optional[str] = None) -> str:
     """Returns a polite prompt asking the caller to repeat when audio is faint or inaudible."""
     lang = (language or "hi-IN").lower()
     if lang.startswith("en"):
-        return "Hello? I'm sorry, I couldn't hear you clearly. Could you please repeat that?"
-    return "Ji hello? Kripya dobara boliye, aapki aawaz theek se nahi aa rahi thi."
+        return "Hello? Sorry, your voice broke up a little there. Could you say that once more?"
+    return "Hello? Sorry, aapki aawaz thodi cut ho gayi. Ek baar phir se bolenge?"
+
+
+def get_still_unclear_message(language: Optional[str] = None) -> str:
+    """Second consecutive unclear turn: suggest a fix instead of repeating the same line."""
+    lang = (language or "hi-IN").lower()
+    if lang.startswith("en"):
+        return "I'm still having a little trouble hearing you. Could you speak a bit closer to the phone?"
+    return "Abhi bhi aawaz thodi clear nahi aa rahi. Phone thoda paas rakh ke bolenge?"
 
 
 def is_tts_cached(text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None) -> bool:
@@ -62,7 +81,8 @@ def is_tts_cached(text: str, target_sample_rate: int = 8000, language_code: Opti
     wet_mix = getattr(settings, "OFFICE_ACOUSTICS_WET", 0.0)
     use_headset = getattr(settings, "ENABLE_HEADSET_OFFICE_SOUND", False)
     amb_level = getattr(settings, "OFFICE_AMBIENCE_LEVEL", 0.0) if use_headset else 0.0
-    eff_lang = "dg" if engine in ("deepgram", "deepgram-aura") else _detect_sarvam_language(clean_text)
+    is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
+    eff_lang = "dg" if (engine in ("deepgram", "deepgram-aura") and not is_hindi) else _detect_sarvam_language(clean_text)
     cache_key = f"{clean_text.lower().strip()}_{target_sample_rate}_{eff_lang}_{speaker}_{engine}_{use_acoustics}_{wet_mix}_{use_headset}_{amb_level}"
     return cache_key in _AUDIO_CHUNK_CACHE
 
@@ -70,42 +90,32 @@ def is_tts_cached(text: str, target_sample_rate: int = 8000, language_code: Opti
 async def warmup_tts():
     """Pre-warms persistent TLS connection to TTS and pre-caches common greetings and emergency fallbacks for 0ms, 0-cost playback."""
     try:
+        await SARVAM_SOCKET_POOL.prewarm()
+    except Exception as e:
+        print(f"[TTSEngine] Sarvam socket pool prewarm warning: {e}")
+    try:
+        # Fixed lines spoken verbatim by the agent. Pulled from the functions that produce them so the
+        # RAM cache always matches what is actually said (stale copies here meant cache misses).
+        from app.services.voice_agent import agent as _agent
+        cfg_ci = {"business_name": "Cloud Intellect", "business_rules": {"topic_en": "our Salesforce programs", "topic_hi": "Salesforce courses"}}
         common_greetings = [
-            # Active tenant greetings (canonical admissions & placement)
-            "Hello, I am Aanya from iDigital Studies, how can I help you with course admissions today?",
-            "Hello, I am Aanya from iDigital Studies, how can I help you?",
-            "Hello! Welcome to iDigitalStudies admissions office. How can I help you today?",
-            "Namaste! iDigitalStudies mein aapka swagat hai. Main aapki kya madad kar sakti hoon?",
-            "Hello, I am Rohan, Placement Counselor at iDigital Studies. How can I assist you with internship and job placement queries today?",
-            "Hello, I am Rohan from Phono Tel, how can I help you?",
-            # Language switch confirmations
-            "Ji bilkul! Ab main Hindi mein baat karungi. Aap digital marketing course ke baare mein kya janna chahte hain?",
-            "Sure, I will continue in English. How can I assist you with our courses today?",
-            # Common affirmative / follow-up transitions
-            "Ji bilkul, main aapko details batati hoon.",
-            "Sure, let me check that for you.",
-            "Sure, please go ahead and tell me what you would like to know about our digital marketing courses or admissions.",
+            _agent.get_tenant_greeting("cloudintellect", cfg_ci),
+            *_agent.LANGUAGE_CONFIRMATIONS.values(),
+            _agent.get_tenant_audible_reply("cloudintellect", cfg_ci, "en-IN"),
+            _agent.get_tenant_audible_reply("cloudintellect", cfg_ci, "hi-IN"),
+            _agent.get_tenant_affirmative_reply("cloudintellect", cfg_ci, "en-IN"),
+            _agent.get_tenant_affirmative_reply("cloudintellect", cfg_ci, "hi-IN"),
+            _agent.get_tenant_farewell_reply("cloudintellect", cfg_ci, "en-IN"),
+            _agent.get_tenant_farewell_reply("cloudintellect", cfg_ci, "hi-IN"),
             # Interactive Brochure Dispatch Flow (WhatsApp / Email)
-            "I'd be happy to send you the brochure! Would you like me to send it on WhatsApp or via Email?",
-            "Main aapko brochure zaroor bhej sakti hoon! Kya aap isse WhatsApp par chahte hain ya Email par?",
-            "Sure! Please say your email address after the beep, and I will note it down.",
-            "Ji bilkul! Kripya beep ke baad apna email address batayein, main note kar loongi.",
-            "Certainly! Could you please share your 10-digit WhatsApp number?",
-            "Ji bilkul! Kripya apna 10-digit WhatsApp number bataiye?",
-            "Please say your email address clearly after the beep, for example name at gmail dot com.",
-            "Kripya beep ke baad apna email address dobara batayein, jaise naam at gmail dot com.",
-            "Could you please tell me if you prefer WhatsApp or Email for receiving the brochure?",
-            "Kripya batayein, kya aap brochure WhatsApp par chahte hain ya Email par?",
-            "Perfect! I have sent the brochure to your Email. You should receive it momentarily. Is there anything else about our courses I can assist you with?",
-            "Perfect! I have sent the brochure to your WhatsApp. You should receive it momentarily. Is there anything else about our courses I can assist you with?",
-            "Bahut badhiya! Maine brochure aapke Email par bhej diya hai. Yeh aapko abhi mil jayega. Aur batayein, hamare courses ke baare mein aap aur kya janna chahte hain?",
-            "Bahut badhiya! Maine brochure aapke WhatsApp par bhej diya hai. Yeh aapko abhi mil jayega. Aur batayein, hamare courses ke baare mein aap aur kya janna chahte hain?",
-            "No problem at all! Feel free to ask anything else about our courses, or let me know how I can assist you.",
-            "Koi baat nahi! Courses ya admissions ke baare mein aapka koi aur sawal ho to zaroor batayein.",
-            # Common Farewells
-            "Have a wonderful day ahead, goodbye!",
-            "Thank you for contacting IDigital studies! Feel free to reach out anytime. Have a wonderful day ahead, goodbye!",
-            "Have a great day!",
+            "Happy to send you the brochure! Would WhatsApp or email work better for you?",
+            "Main brochure zaroor bhej deti hoon! WhatsApp par bhejun ya email par?",
+            "Sure! Go ahead and say your email address after the beep, and I'll note it down.",
+            "Ji bilkul! Beep ke baad apna email address bol dijiye, main note kar leti hoon.",
+            "Sure! What's your WhatsApp number?",
+            "Ji bilkul! Aapka WhatsApp number bata dijiye?",
+            "No problem at all! Is there anything else you'd like to know?",
+            "Koi baat nahi! Aur kuch jaanna ho toh bataiye.",
             # Emergency fail-safes
             get_graceful_transfer_message("en-IN"),
             get_graceful_transfer_message("hi-IN"),
@@ -122,6 +132,14 @@ async def warmup_tts():
                 for r in rows:
                     if r[0] and r[0].strip() and r[0].strip() not in common_greetings:
                         common_greetings.append(r[0].strip())
+                # Tenant-configured fast-path phrases (identity, farewell, fee deflection, ...)
+                import json as _json
+                cfg_rows = conn.execute(text("SELECT business_rules FROM tenant_config WHERE is_active = true")).fetchall()
+                for (rules,) in cfg_rows:
+                    rules = rules if isinstance(rules, dict) else (_json.loads(rules) if rules else {})
+                    for phrase in (rules or {}).get("prewarm_phrases", []) or []:
+                        if phrase and phrase.strip() and phrase.strip() not in common_greetings:
+                            common_greetings.append(phrase.strip())
         except Exception as db_err:
             print(f"[TTSEngine] DB agent greetings warmup skip: {db_err}")
 
@@ -134,7 +152,12 @@ async def warmup_tts():
 
 
 async def keepalive_ping_tts():
-    """Background heartbeat ping to keep TTS TLS connection hot at all times."""
+    """Background heartbeat: keeps the pooled Sarvam TTS sockets warm and the REST TLS connection hot."""
+    try:
+        if getattr(settings, "SARVAM_API_KEY", None):
+            await SARVAM_SOCKET_POOL.prewarm()
+    except Exception:
+        pass
     try:
         client = _get_http_client()
         if getattr(settings, "TTS_ENGINE", "deepgram").lower() == "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
@@ -170,6 +193,69 @@ def clean_text_for_speech(text: str) -> str:
             raw = f"{m.group(1)}@{m.group(2)}.{dom}"
             return format_email_for_speech(raw)
         text = re.sub(spoken_email_regex, _fix_spoken_email, text, flags=re.IGNORECASE)
+
+    # 3. Conversational expansion of common symbols for natural speech
+    text = re.sub(r'(\d+)%', r'\1 percent', text)
+    text = re.sub(r'%', ' percent', text)
+    text = re.sub(r'(\d+)\+', r'\1 plus', text)
+    text = re.sub(r'\s*&\s*', ' and ', text)
+    text = re.sub(r'[/\\|]', ' ', text)
+
+    # 4. Spoken Year & Number Normalization (prevents letter-by-letter / digit-by-digit reading)
+    # Expand 4-digit years (2012 -> twenty twelve, etc.)
+    years_map = {
+        '2012': 'twenty twelve',
+        '2013': 'twenty thirteen',
+        '2014': 'twenty fourteen',
+        '2015': 'twenty fifteen',
+        '2016': 'twenty sixteen',
+        '2017': 'twenty seventeen',
+        '2018': 'twenty eighteen',
+        '2019': 'twenty nineteen',
+        '2020': 'twenty twenty',
+        '2021': 'twenty twenty-one',
+        '2022': 'twenty twenty-two',
+        '2023': 'twenty twenty-three',
+        '2024': 'twenty twenty-four',
+        '2025': 'twenty twenty-five',
+        '2026': 'twenty twenty-six',
+        '2027': 'twenty twenty-seven',
+        '2028': 'twenty twenty-eight',
+    }
+    for yr, spoken in years_map.items():
+        text = re.sub(rf'\b{yr}\b', spoken, text)
+
+    # Expand ratings (5-star, 5 star, 5-STAR, 5* -> five star)
+    num_words = {'1': 'one', '2': 'two', '3': 'three', '4': 'four', '5': 'five'}
+    def _star_sub(m):
+        n = m.group(1)
+        word = num_words.get(n, n)
+        return f'{word} star'
+    text = re.sub(r'\b([1-5])\s*[-*]?\s*(?:star|STAR)\b', _star_sub, text)
+    text = re.sub(r'\bSTAR\b', 'star', text)
+
+    # Expand large metrics so TTS does not say 'one four zero zero' or 'five zero zero zero'
+    text = re.sub(r'\b1400\b', 'fourteen hundred', text)
+    text = re.sub(r'\b5000\b', 'five thousand', text)
+    text = re.sub(r'\b300\b', 'three hundred', text)
+    text = re.sub(r'\b150\b', 'one fifty', text)
+    text = re.sub(r'\b20\s+plus\b', 'twenty plus', text)
+
+    # Expand salary packages (32.5 LPA -> thirty-two point five LPA)
+    text = re.sub(r'\b32\.5\s*LPA\b', 'thirty-two point five LPA', text, flags=re.IGNORECASE)
+    text = re.sub(r'\b15\s*LPA\b', 'fifteen LPA', text, flags=re.IGNORECASE)
+    text = re.sub(r'\b10\s*LPA\b', 'ten LPA', text, flags=re.IGNORECASE)
+    text = re.sub(r'\b7\s*LPA\b', 'seven LPA', text, flags=re.IGNORECASE)
+    text = re.sub(r'\b5\s*LPA\b', 'five LPA', text, flags=re.IGNORECASE)
+
+    # Prevent common capitalized words from being spelled letter-by-letter
+    caps_to_lower = [
+        'STAR', 'STARS', 'COURSE', 'COURSES', 'BATCH', 'BATCHES', 'ONLINE', 'OFFLINE',
+        'HYBRID', 'PLACEMENT', 'PLACEMENTS', 'GOOGLE', 'REVIEWS', 'RATING', 'RATINGS',
+        'DEMO', 'FEES', 'ADMISSION', 'ADMISSIONS', 'CLASS', 'CLASSES', 'STUDENT', 'STUDENTS'
+    ]
+    for w in caps_to_lower:
+        text = re.sub(rf'\b{w}\b', w.lower(), text)
 
     text = re.sub(r'\s+', ' ', text).strip()
     return text
@@ -245,20 +331,33 @@ def _detect_sarvam_language(text: str) -> str:
     if re.search(r'\b(?:english|in english|only english)\b', lower_text):
         return "en-IN"
 
-    # 3. Common Romanized Hinglish vocabulary
-    tokens = set(re.findall(r'\b[a-zA-Z]+\b', lower_text))
-    hinglish_keywords = {
-        "namaste", "aap", "aapka", "aapko", "kya", "madad", "hamare", "yahan",
-        "hai", "hain", "karein", "bataiye", "batao", "batado", "shukriya", "dhanyawad", "ji", "haanji",
-        "bilkul", "zaroor", "kitna", "kitni", "kaise", "padhai", "sikhna",
-        "chahiye", "karna", "hoga", "hogi", "baat", "suno", "theek", "batati",
-        "samjha", "deti", "karti", "hoon", "paise", "karenge", "milega", "bolo",
-        "bolte", "accha", "achha", "karo", "pata", "bhi", "bahut", "mujhe", "mera", "meri", "kuch"
-    }
-    if len(tokens.intersection(hinglish_keywords)) >= 1:
+    # 3. Romanized Hinglish vocabulary.
+    # Words that are also common English ('me', 'par', 'hum', 'din', 'mere', 'bhi'...) are deliberately excluded:
+    # a single one of them used to flip English callers ("tell me about the course") into Hinglish mid-call.
+    tokens = re.findall(r'\b[a-zA-Z]+\b', lower_text)
+    hits = sum(1 for t in tokens if t in _HINGLISH_MARKERS)
+    strong = any(t in _STRONG_HINGLISH_MARKERS for t in tokens)
+    if hits >= 2 or (strong and len(tokens) <= 4):
         return "hi-IN"
 
     return "en-IN"
+
+
+# Unambiguous Hindi words: enough on their own in a short utterance ("haan ji", "kya fees?", "theek hai").
+_STRONG_HINGLISH_MARKERS = {
+    "namaste", "aap", "aapka", "aapko", "aapke", "aapki", "kya", "kyun", "kaise", "kaisa", "kaisi", "kitna", "kitni",
+    "kitne", "haan", "haanji", "nahi", "nahin", "nhi", "theek", "thik", "accha", "achha", "acha", "bataiye", "batao",
+    "batado", "mujhe", "hamare", "hamara", "hamari", "chahiye", "karna", "karenge", "hoon", "kuch", "bilkul", "zaroor",
+    "shukriya", "dhanyawad", "matlab", "samajh", "samjha", "kahan", "kab", "kaun", "koun",
+}
+_HINGLISH_MARKERS = _STRONG_HINGLISH_MARKERS | {
+    "hai", "hain", "karein", "madad", "yahan", "ji", "padhai", "sikhna", "karne", "hoga", "hogi", "hoge", "baat",
+    "suno", "batati", "batate", "deti", "dete", "deta", "karti", "karta", "karte", "hu", "paise", "milega", "milegi",
+    "bolo", "bolte", "achhi", "karo", "pata", "bahut", "mera", "meri", "humko", "apna", "apne", "apni", "raha",
+    "rahi", "rahe", "mein", "wali", "wale", "wala", "sakte", "sakti", "sakta", "paaye", "paya", "aaya", "aayi",
+    "aaye", "swagat", "kripya", "sampark", "khushi", "mahine", "mahina", "saal", "shuru", "khatam", "pehle", "baad",
+    "aur", "se", "ko", "ke", "ki", "ka", "liye", "bheja", "bhej", "suniye", "dekhiye", "bhi", "toh", "abhi", "kar",
+}
 
 
 def is_indic_text(text: str) -> bool:
@@ -333,7 +432,8 @@ async def _synthesize_sarvam_rest_pcm(clean_text: str, target_sample_rate: int =
         "target_language_code": lang,
         "speaker": speaker,
         "speech_sample_rate": target_sample_rate,
-        "model": model
+        "model": model,
+        **_sarvam_voice_params(),
     }
     for attempt in range(2):
         try:
@@ -354,50 +454,151 @@ async def _synthesize_sarvam_rest_pcm(clean_text: str, target_sample_rate: int =
     return b""
 
 
+class _SarvamSocket:
+    __slots__ = ("ws", "created", "last_used", "chars")
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.created = self.last_used = time.monotonic()
+        self.chars = 0
+
+
+class SarvamTTSSocketPool:
+    """
+    Pre-connected, pre-configured Sarvam TTS WebSockets, reused across sentences and turns.
+    Opening a socket per sentence (the old behaviour) cost 140-260 ms of TLS + handshake before any audio;
+    a warm socket starts returning audio ~150-250 ms sooner. Sockets are keyed by voice config, retired well
+    before Sarvam's ~2,500 characters-per-session limit, and never reused after an interrupted utterance.
+    """
+    IDLE_PER_KEY = 2
+    MAX_AGE_S = 240.0
+    MAX_IDLE_S = 40.0
+    MAX_CHARS = 1800
+
+    def __init__(self):
+        self._idle: Dict[tuple, List[_SarvamSocket]] = {}
+        self._refilling: set = set()
+
+    @staticmethod
+    def _key(lang: str) -> tuple:
+        params = _sarvam_voice_params()
+        return (lang, getattr(settings, "SARVAM_SPEAKER", "ritu"), getattr(settings, "SARVAM_MODEL", "bulbul:v3"),
+                params.get("pace"), params.get("temperature"))
+
+    def _fresh(self, sock: _SarvamSocket) -> bool:
+        now = time.monotonic()
+        try:
+            is_open = sock.ws.state.name == "OPEN"
+        except Exception:
+            is_open = False
+        return (is_open and now - sock.created < self.MAX_AGE_S and now - sock.last_used < self.MAX_IDLE_S
+                and sock.chars < self.MAX_CHARS)
+
+    async def _connect(self, lang: str) -> _SarvamSocket:
+        url = f"wss://api.sarvam.ai/text-to-speech/ws?model={getattr(settings, 'SARVAM_MODEL', 'bulbul:v3')}&send_completion_event=true"
+        ws = await websockets.connect(
+            url, additional_headers={"Api-Subscription-Key": settings.SARVAM_API_KEY},
+            ping_interval=15, ping_timeout=10, close_timeout=2, open_timeout=4,
+        )
+        await ws.send(json.dumps({"type": "config", "data": {
+            "language_code": lang, "speaker": getattr(settings, "SARVAM_SPEAKER", "ritu"), **_sarvam_voice_params(),
+        }}))
+        return _SarvamSocket(ws)
+
+    async def acquire(self, lang: str) -> Tuple[_SarvamSocket, bool]:
+        """Returns (socket, was_warm)."""
+        key = self._key(lang)
+        idle = self._idle.setdefault(key, [])
+        while idle:
+            sock = idle.pop()
+            if self._fresh(sock):
+                self._schedule_refill(lang)
+                return sock, True
+            asyncio.ensure_future(self._close(sock))
+        sock = await self._connect(lang)
+        self._schedule_refill(lang)
+        return sock, False
+
+    def release(self, sock: _SarvamSocket, lang: str, reusable: bool):
+        sock.last_used = time.monotonic()
+        idle = self._idle.setdefault(self._key(lang), [])
+        if reusable and self._fresh(sock) and len(idle) < self.IDLE_PER_KEY:
+            idle.append(sock)
+        else:
+            asyncio.ensure_future(self._close(sock))
+
+    def _schedule_refill(self, lang: str):
+        key = self._key(lang)
+        if key in self._refilling:
+            return
+        self._refilling.add(key)
+
+        async def _refill():
+            try:
+                idle = self._idle.setdefault(key, [])
+                idle[:] = [s for s in idle if self._fresh(s)]
+                while len(idle) < self.IDLE_PER_KEY:
+                    idle.append(await self._connect(lang))
+            except Exception as e:  # noqa: BLE001
+                print(f"[TTSEngine] Sarvam socket pool refill failed ({lang}): {e}")
+            finally:
+                self._refilling.discard(key)
+
+        try:
+            asyncio.get_running_loop().create_task(_refill())
+        except RuntimeError:
+            self._refilling.discard(key)
+
+    async def prewarm(self, langs=("en-IN", "hi-IN")):
+        if not getattr(settings, "SARVAM_API_KEY", None):
+            return
+        for lang in langs:
+            self._schedule_refill(lang)
+
+    async def close_all(self):
+        socks = [sk for idle in self._idle.values() for sk in idle]
+        self._idle.clear()
+        await asyncio.gather(*(self._close(sk) for sk in socks), return_exceptions=True)
+
+    @staticmethod
+    async def _close(sock: _SarvamSocket):
+        try:
+            await sock.ws.close()
+        except Exception:
+            pass
+
+
+SARVAM_SOCKET_POOL = SarvamTTSSocketPool()
+
+
 async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None):
     """
-    Ultra-low latency streaming TTS using Sarvam AI WebSocket API.
-    Streams 16-bit linear PCM audio chunks (640 bytes) with Time-To-First-Byte of ~220-450ms.
-    Decodes audio/mpeg on the fly using PyAV to eliminate buffer latency.
-    Uses caller's session language_code if provided to prevent sentence-by-sentence voice flipping.
+    Streaming TTS over a pooled Sarvam WebSocket. Yields 640-byte 16-bit PCM chunks as MP3 frames arrive.
+    Falls back to REST only if nothing was spoken yet (falling back mid-sentence used to replay the start).
     """
     if not getattr(settings, "SARVAM_API_KEY", None):
         return
 
-    url = f"wss://api.sarvam.ai/text-to-speech/ws?model={getattr(settings, 'SARVAM_MODEL', 'bulbul:v3')}&send_completion_event=true"
-    headers = {"Api-Subscription-Key": settings.SARVAM_API_KEY}
-    speaker = getattr(settings, "SARVAM_SPEAKER", "ritu")
     lang = language_code or _detect_sarvam_language(clean_text)
-
-    try:
-        async with websockets.connect(
-            url,
-            additional_headers=headers,
-            ping_interval=15,
-            ping_timeout=10,
-            close_timeout=5
-        ) as ws:
-            config = {
-                "type": "config",
-                "data": {
-                    "language_code": lang,
-                    "speaker": speaker,
-                    "pace": 1.05
-                }
-            }
-            await ws.send(json.dumps(config))
+    emitted_any = False
+    for attempt in range(2):
+        sock = None
+        completed = False
+        try:
+            sock, was_warm = await SARVAM_SOCKET_POOL.acquire(lang)
+            ws = sock.ws
             await ws.send(json.dumps({"type": "text", "data": {"text": clean_text}}))
             await ws.send(json.dumps({"type": "flush"}))
+            sock.chars += len(clean_text)
 
             codec = av.CodecContext.create('mp3', 'r')
             resampler = av.AudioResampler(format='s16', layout='mono', rate=target_sample_rate)
             buffer = bytearray()
-
             while True:
                 try:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=3.5)
+                    msg = await asyncio.wait_for(ws.recv(), timeout=7.0)
                 except asyncio.TimeoutError:
-                    print("[TTSEngine] Sarvam WS recv timed out (3.5s), finishing current buffer")
+                    print(f"[TTSEngine] Sarvam WS recv timed out (7.0s) for text '{clean_text[:30]}...'")
                     break
                 data = json.loads(msg)
                 mtype = data.get("type")
@@ -405,16 +606,17 @@ async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000,
                     raw_b64 = data.get("data", {}).get("audio", "")
                     if not raw_b64:
                         continue
-                    mp3_data = base64.b64decode(raw_b64)
-                    for packet in codec.parse(mp3_data):
+                    for packet in codec.parse(base64.b64decode(raw_b64)):
                         for frame in codec.decode(packet):
                             for res_frame in resampler.resample(frame):
                                 buffer.extend(res_frame.to_ndarray().tobytes())
                                 while len(buffer) >= 640:
                                     send_chunk = bytes(buffer[:640])
                                     del buffer[:640]
+                                    emitted_any = True
                                     yield send_chunk
                 elif mtype == "event" and data.get("data", {}).get("event_type") == "final":
+                    completed = True
                     break
                 elif mtype == "error":
                     print(f"[TTSEngine] Sarvam WS error message: {data}")
@@ -422,16 +624,26 @@ async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000,
 
             if buffer:
                 remainder = len(buffer) % 320
-                if remainder != 0:
+                if remainder:
                     buffer.extend(b"\x00" * (320 - remainder))
+                emitted_any = True
                 yield bytes(buffer)
+        except Exception as e:  # noqa: BLE001
+            print(f"[TTSEngine] Sarvam WS streaming exception (attempt {attempt + 1}): {e}")
+        finally:
+            # Only a socket that finished its utterance cleanly goes back to the pool: one abandoned mid-sentence
+            # (barge-in, error) would deliver the rest of the old audio to the next sentence.
+            if sock is not None:
+                SARVAM_SOCKET_POOL.release(sock, lang, reusable=completed)
+        if emitted_any or completed:
+            return
+        # A pooled socket can be silently dead (server-side idle close): retry once on a fresh one.
 
-    except Exception as e:
-        print(f"[TTSEngine] Sarvam WS streaming exception ({e}), falling back to REST")
-        rest_pcm = await _synthesize_sarvam_rest_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=lang)
-        if rest_pcm:
-            for chunk in chunk_pcm_audio(rest_pcm, chunk_size=640):
-                yield chunk
+    print(f"[TTSEngine] Sarvam WS produced no audio for '{clean_text[:30]}...', falling back to REST")
+    rest_pcm = await _synthesize_sarvam_rest_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=lang)
+    if rest_pcm:
+        for chunk in chunk_pcm_audio(rest_pcm, chunk_size=640):
+            yield chunk
 
 
 def _postprocess_pcm(pcm: bytes, target_sample_rate: int = 8000) -> bytes:
@@ -465,9 +677,10 @@ async def synthesize_pcm(text: str, target_sample_rate: int = 8000, language_cod
         return b""
 
     engine = getattr(settings, "TTS_ENGINE", "deepgram").lower()
+    is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
 
-    # 1. Primary when deepgram (Development & Testing)
-    if engine == "deepgram" and settings.DEEPGRAM_API_KEY:
+    # 1. Primary when deepgram (only for pure English, never for Hindi/Hinglish as Deepgram Aura is American English)
+    if engine == "deepgram" and not is_hindi and settings.DEEPGRAM_API_KEY:
         voice_model = getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
         url = f"https://api.deepgram.com/v1/speak?model={voice_model}&encoding=linear16&sample_rate={target_sample_rate}&container=none"
         headers = {
@@ -503,15 +716,16 @@ async def synthesize_pcm(text: str, target_sample_rate: int = 8000, language_cod
         if pcm:
             return _postprocess_pcm(pcm, target_sample_rate)
 
-    # 3. Primary when sarvam (Production) OR Indic fallback
-    if (engine == "sarvam" or (engine != "deepgram" and is_indic_text(clean_text))) and getattr(settings, "SARVAM_API_KEY", None):
+    # 3. Primary when sarvam (Production) OR Indic text fallback (Hindi/Hinglish)
+    if (engine == "sarvam" or is_hindi) and getattr(settings, "SARVAM_API_KEY", None):
+        eff_lang = "hi-IN" if is_hindi else (language_code or _detect_sarvam_language(clean_text))
         chunks = []
-        async for c in _stream_sarvam_ws_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=language_code):
+        async for c in _stream_sarvam_ws_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=eff_lang):
             chunks.append(c)
         if chunks:
             return _postprocess_pcm(b"".join(chunks), target_sample_rate)
         # Fallback to REST
-        rest_pcm = await _synthesize_sarvam_rest_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=language_code)
+        rest_pcm = await _synthesize_sarvam_rest_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=eff_lang)
         if rest_pcm:
             return _postprocess_pcm(rest_pcm, target_sample_rate)
 
@@ -551,7 +765,7 @@ async def synthesize_pcm(text: str, target_sample_rate: int = 8000, language_cod
             }
             payload = {
                 "text": clean_text,
-                "model_id": "eleven_monolingual_v1",
+                "model_id": getattr(settings, "ELEVENLABS_MODEL_ID", "eleven_turbo_v2_5"),
                 "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}
             }
             res = await client.post(url, headers=headers, json=payload)
@@ -569,6 +783,42 @@ async def synthesize_pcm(text: str, target_sample_rate: int = 8000, language_cod
         return _postprocess_pcm(pcm, target_sample_rate)
 
     return b""
+
+
+# TTS engines pad every utterance with 120-240 ms of leading silence (and some trailing). On a phone call that is
+# pure added latency before each reply, and between sentences it stacked with the player's own pause into
+# ~350 ms dead gaps. Keep a short lead-in so the first consonant isn't clipped.
+SILENCE_RMS = 120
+KEEP_LEAD_MS = 40
+KEEP_TAIL_MS = 80
+
+
+async def _trim_tts_silence(chunks, chunk_bytes: int = 640):
+    from app.core.audio_utils import pcm_rms as _rms
+    keep_lead = max(1, (KEEP_LEAD_MS * 16) // chunk_bytes)
+    keep_tail = max(1, (KEEP_TAIL_MS * 16) // chunk_bytes)
+    lead: List[bytes] = []
+    started = False
+    held: List[bytes] = []  # trailing-silence candidates, released if more speech follows
+    async for ch in chunks:
+        quiet = _rms(ch, 2) < SILENCE_RMS
+        if not started:
+            if quiet:
+                lead.append(ch)
+                lead = lead[-keep_lead:]
+                continue
+            started = True
+            for c in lead:
+                yield c
+        if quiet:
+            held.append(ch)
+            continue
+        for c in held:
+            yield c
+        held = []
+        yield ch
+    for c in held[:keep_tail]:
+        yield c
 
 
 async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None):
@@ -613,8 +863,62 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
         headset_eq=use_headset
     ) if use_acoustics else None
 
+    is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
+
     async def _raw_chunk_generator():
-        # 1. Primary when deepgram: Deepgram Aura TTS (Development & Testing)
+        # 1. Primary when elevenlabs: ElevenLabs Streaming Low-Latency PCM
+        if engine == "elevenlabs" and settings.ELEVENLABS_API_KEY:
+            eleven_emitted = False
+            voice_id = getattr(settings, "ELEVENLABS_VOICE_ID", "Xb7hH8MSUJpSbSDYk0k2")
+            model_id = getattr(settings, "ELEVENLABS_MODEL_ID", "eleven_turbo_v2_5")
+            fmt = "pcm_8000" if target_sample_rate == 8000 else "pcm_16000"
+            url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format={fmt}"
+            headers = {
+                "xi-api-key": settings.ELEVENLABS_API_KEY,
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "text": clean_text,
+                "model_id": model_id,
+                "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}
+            }
+            client = _get_http_client()
+            try:
+                async with client.stream("POST", url, headers=headers, json=payload, timeout=12.0) as response:
+                    if response.status_code == 200:
+                        buffer = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            buffer.extend(chunk)
+                            while len(buffer) >= 640:
+                                out_chunk = bytes(buffer[:640])
+                                del buffer[:640]
+                                eleven_emitted = True
+                                yield out_chunk
+                        if buffer:
+                            rem = bytes(buffer)
+                            pad = b"\x00" * (640 - len(rem)) if len(rem) < 640 else b""
+                            eleven_emitted = True
+                            yield rem + pad
+                        return
+                    else:
+                        err_body = await response.aread()
+                        print(f"[TTSEngine] ElevenLabs streaming TTS error ({response.status_code}): {err_body.decode('utf-8', errors='ignore')}")
+            except Exception as e:
+                print(f"[TTSEngine] ElevenLabs stream exception: {e}")
+            if eleven_emitted:
+                return
+
+        # 2. Primary when sarvam (Production 100% Real Indian Voice): Sarvam AI WebSocket
+        if (engine == "sarvam" or (is_hindi and engine not in ("deepgram", "elevenlabs"))) and getattr(settings, "SARVAM_API_KEY", None):
+            sarvam_emitted = False
+            eff_lang = language_code or _detect_sarvam_language(clean_text)
+            async for chunk in _stream_sarvam_ws_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=eff_lang):
+                sarvam_emitted = True
+                yield chunk
+            if sarvam_emitted:
+                return
+
+        # 3. Primary when deepgram: Deepgram Aura TTS
         if engine == "deepgram" and settings.DEEPGRAM_API_KEY:
             deepgram_emitted = False
             voice_model = getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
@@ -668,20 +972,11 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
             if deepgram_emitted:
                 return
 
-        # 2. Primary when edge-tts: Microsoft Neural Voice (Neerja / Swara)
+        # 3. Primary when edge-tts: Microsoft Neural Voice (Neerja / Swara)
         if engine in ("edge-tts", "edgetts", "microsoft"):
             async for chunk in _stream_edge_tts_pcm(clean_text, target_sample_rate=target_sample_rate):
                 yield chunk
             return
-
-        # 3. Primary when sarvam (Production) OR Indic text fallback
-        if (engine == "sarvam" or (engine != "deepgram" and is_indic_text(clean_text))) and getattr(settings, "SARVAM_API_KEY", None):
-            sarvam_emitted = False
-            async for chunk in _stream_sarvam_ws_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=eff_lang):
-                sarvam_emitted = True
-                yield chunk
-            if sarvam_emitted:
-                return
 
         # 4. Fallback to Deepgram Aura TTS if not already attempted
         if engine != "deepgram" and settings.DEEPGRAM_API_KEY:
@@ -736,7 +1031,7 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
         async for chunk in _stream_edge_tts_pcm(clean_text, target_sample_rate=target_sample_rate):
             yield chunk
 
-    async for raw_chunk in _raw_chunk_generator():
+    async for raw_chunk in _trim_tts_silence(_raw_chunk_generator()):
         processed_chunk = flt.process_chunk(raw_chunk) if flt is not None else raw_chunk
         if can_cache:
             collected_chunks.append(processed_chunk)
@@ -764,7 +1059,7 @@ async def generate_speech(text: str, voice_name: Optional[str] = None) -> bytes:
     """
     clean_text = clean_text_for_speech(text)
     if not clean_text:
-        clean_text = "Hello from iDigitalStudies."
+        clean_text = "Hello from Cloud Intellect."
 
     engine = getattr(settings, "TTS_ENGINE", "deepgram").lower()
 
@@ -826,11 +1121,11 @@ async def generate_speech(text: str, voice_name: Optional[str] = None) -> bytes:
     return await _generate_edge_tts_speech(clean_text, voice_name)
 
 
-async def _generate_sarvam_speech(text: str) -> Optional[bytes]:
+async def _generate_sarvam_speech(text: str, speaker: Optional[str] = None, language_code: Optional[str] = None) -> Optional[bytes]:
     """Generates audio bytes via Sarvam AI API for web simulator / REST endpoints."""
-    speaker = getattr(settings, "SARVAM_SPEAKER", "ritu")
+    speaker = speaker or getattr(settings, "SARVAM_SPEAKER", "ritu")
     model = getattr(settings, "SARVAM_MODEL", "bulbul:v3")
-    lang = _detect_sarvam_language(text)
+    lang = language_code or _detect_sarvam_language(text)
     url = "https://api.sarvam.ai/text-to-speech"
     headers = {
         "api-subscription-key": settings.SARVAM_API_KEY,
@@ -841,7 +1136,8 @@ async def _generate_sarvam_speech(text: str) -> Optional[bytes]:
         "target_language_code": lang,
         "speaker": speaker,
         "speech_sample_rate": 24000,
-        "model": model
+        "model": model,
+        **_sarvam_voice_params(),
     }
     client = _get_http_client()
     res = await client.post(url, headers=headers, json=payload)
@@ -865,7 +1161,7 @@ async def _generate_elevenlabs_speech(text: str) -> Optional[bytes]:
     
     payload = {
         "text": text,
-        "model_id": "eleven_monolingual_v1",
+        "model_id": getattr(settings, "ELEVENLABS_MODEL_ID", "eleven_turbo_v2_5"),
         "voice_settings": {
             "stability": 0.5,
             "similarity_boost": 0.75

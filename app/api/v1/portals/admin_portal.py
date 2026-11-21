@@ -505,6 +505,9 @@ def admin_create_tenant(req: AdminTenantCreateRequest):
         })
         conn.commit()
 
+        from app.services.tenant.entitlements import assign_plan_for_new_tenant
+        assign_plan_for_new_tenant(tenant_id, req.plan or "starter", updated_by="admin")
+
         try:
             from app.core.tenant_service import _TENANT_CONFIG_CACHE, set_did_tenant_mapping
             _TENANT_CONFIG_CACHE.pop(tenant_id, None)

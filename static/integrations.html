@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Integrations & Plan · QwickCall</title>
+<link rel="icon" href="/favicon.svg">
+<style>
+:root{
+  --bg:#f8f7f4;--surface:#fff;--subtle:#f3efe9;--card:#faf8f5;--border:#e5dfd5;--border-strong:#d7cfc2;
+  --text:#1c1815;--text-2:#3d352e;--muted:#665b52;--accent:#2b2118;--accent-hover:#3e3024;--brown:#8c5e3c;
+  --ok:#2f6b3a;--ok-bg:#eaf3ec;--warn:#945f18;--warn-bg:#faf3e6;--bad:#a3352b;--bad-bg:#f9ebe8;
+  --radius:12px;--font:"Plus Jakarta Sans",Inter,system-ui,-apple-system,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#171411;--surface:#201c18;--subtle:#2a251f;--card:#1d1915;--border:#3a332b;--border-strong:#4a4137;
+  --text:#f2ede6;--text-2:#d9d1c6;--muted:#a69a8c;--accent:#efe6da;--accent-hover:#fff;--brown:#c9956b;
+  --ok:#7ccf8c;--ok-bg:#1f3324;--warn:#e0b064;--warn-bg:#3a2d17;--bad:#f08f84;--bad-bg:#3c2220;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 var(--font)}
+a{color:var(--brown)}
+.wrap{max-width:1040px;margin:0 auto;padding:28px 16px 64px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:22px}
+h1{font-size:24px;margin:0;letter-spacing:-.01em}
+h2{font-size:17px;margin:0 0 4px}
+.sub{color:var(--muted);margin:2px 0 0}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px;margin-bottom:18px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12.5px;font-weight:600;border:1px solid var(--border)}
+.pill.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
+.pill.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
+.pill.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}
+.pill.plan{background:var(--accent);color:var(--surface);border-color:transparent}
+.meter{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px}
+.meter .label{font-size:13px;color:var(--muted)}
+.meter .val{font-size:20px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.bar{height:6px;background:var(--subtle);border-radius:9px;margin-top:8px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--brown);border-radius:9px}
+.bar>i.full{background:var(--bad)}
+.feat{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--border)}
+.feat:first-of-type{border-top:0}
+.feat .name{font-weight:600}.feat .desc{color:var(--muted);font-size:13.5px}
+button,.btn{font:inherit;font-weight:600;font-size:14px;border-radius:9px;padding:8px 14px;cursor:pointer;border:1px solid var(--accent);background:var(--accent);color:var(--surface)}
+button:hover{background:var(--accent-hover)}
+button.ghost{background:transparent;color:var(--text);border-color:var(--border-strong)}
+button.ghost:hover{background:var(--subtle)}
+button:disabled{opacity:.55;cursor:not-allowed}
+label{display:block;font-size:13px;font-weight:600;color:var(--text-2);margin:0 0 5px}
+input,select,textarea{font:inherit;width:100%;padding:9px 11px;border:1px solid var(--border-strong);border-radius:9px;background:var(--surface);color:var(--text)}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--brown);outline-offset:1px;border-color:var(--brown)}
+textarea{font-family:var(--mono);font-size:13px;min-height:130px}
+.field{margin-bottom:12px}
+.code{font-family:var(--mono);font-size:13px;background:var(--card);border:1px solid var(--border);border-radius:9px;padding:10px 12px;word-break:break-all;flex:1;min-width:0}
+.note{font-size:13.5px;color:var(--muted)}
+.alert{border-radius:10px;padding:12px 14px;margin:12px 0;font-size:14px}
+.alert.warn{background:var(--warn-bg);color:var(--warn)}
+.alert.ok{background:var(--ok-bg);color:var(--ok)}
+.alert.bad{background:var(--bad-bg);color:var(--bad)}
+.locked{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:var(--card);border:1px dashed var(--border-strong);border-radius:10px;padding:16px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:9px 8px;border-top:1px solid var(--border);vertical-align:top}
+th{font-size:12.5px;color:var(--muted);font-weight:600;border-top:0}
+.tablewrap{overflow-x:auto}
+pre{font-family:var(--mono);font-size:12.5px;background:var(--card);border:1px solid var(--border);border-radius:9px;padding:12px;overflow-x:auto;margin:8px 0 0}
+details summary{cursor:pointer;font-weight:600;color:var(--text-2)}
+.hidden{display:none!important}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--accent);color:var(--surface);padding:10px 16px;border-radius:10px;font-weight:600;z-index:9}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Integrations &amp; plan</h1>
+      <p class="sub" id="who">Loading your account…</p>
+    </div>
+    <a class="btn ghost" href="/" style="text-decoration:none;border:1px solid var(--border-strong);border-radius:9px;padding:8px 14px;color:var(--text);font-weight:600">← Back to dashboard</a>
+  </header>
+
+  <div id="signin" class="card hidden">
+    <h2>Please sign in first</h2>
+    <p class="sub">Open the <a href="/">QwickCall dashboard</a>, sign in, then come back to this page.</p>
+  </div>
+
+  <div id="app" class="hidden">
+    <section class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><h2>Your plan</h2><p class="sub">What's included and how much you've used.</p></div>
+        <span class="pill plan" id="planName">—</span>
+      </div>
+      <div class="grid" id="meters" style="margin-top:16px"></div>
+    </section>
+
+    <section class="card" id="crmCard">
+      <h2>CRM webhook</h2>
+      <p class="sub">Send leads from your CRM (HubSpot, Zoho, Salesforce, LeadSquared, Pipedrive or any other). Our AI calls each lead and sends the result back to your CRM.</p>
+      <div id="crmLocked" class="locked hidden" style="margin-top:14px">
+        <div><strong>Not enabled for your account</strong><div class="note">Contact the QwickCall team for this feature.</div></div>
+        <button data-request="crm_webhook">Contact QwickCall team</button>
+      </div>
+      <div id="crmBody" class="hidden">
+        <h3 style="font-size:15px;margin:18px 0 8px">1. Your webhook</h3>
+        <div id="secretBox" class="hidden">
+          <div class="alert warn"><strong>Copy this now.</strong> The secret is shown only once. Paste the full URL into your CRM's webhook or automation settings.</div>
+          <label>Webhook URL (paste into your CRM)</label>
+          <div class="row"><div class="code" id="fullUrl"></div><button class="ghost" data-copy="fullUrl">Copy</button></div>
+          <label style="margin-top:10px">Secret (use it to verify results we send you)</label>
+          <div class="row"><div class="code" id="secretVal"></div><button class="ghost" data-copy="secretVal">Copy</button></div>
+        </div>
+        <div id="noSecret" class="hidden">
+          <p class="note">You haven't generated a webhook yet.</p>
+        </div>
+        <div id="hasSecret" class="hidden">
+          <label>Webhook address</label>
+          <div class="row"><div class="code" id="baseUrl"></div></div>
+          <p class="note">Your full URL also contains your secret token, which isn't shown again. Generate a new one if you've lost it (the old one stops working).</p>
+        </div>
+        <div class="row" style="margin-top:10px"><button id="rotateBtn">Generate webhook</button></div>
+
+        <h3 style="font-size:15px;margin:24px 0 8px">2. Where to send call results</h3>
+        <div class="grid">
+          <div class="field" style="grid-column:1/-1"><label for="cbUrl">Callback URL (your CRM or automation endpoint, https)</label><input id="cbUrl" placeholder="https://your-crm.example.com/qwickcall-results"></div>
+          <div class="field"><label for="winStart">Call from (local time)</label><input id="winStart" type="time"></div>
+          <div class="field"><label for="winEnd">Call until</label><input id="winEnd" type="time"></div>
+          <div class="field"><label for="maxAtt">Attempts if no answer</label><select id="maxAtt"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></div>
+          <div class="field"><label for="retryMin">Minutes between attempts</label><input id="retryMin" type="number" min="5" max="1440"></div>
+        </div>
+        <div class="row"><button id="saveCrm">Save settings</button><button class="ghost" id="testCb">Send test result</button><span class="note" id="cbStatus"></span></div>
+
+        <h3 style="font-size:15px;margin:24px 0 8px">3. Check a sample lead (no call is placed)</h3>
+        <p class="note">Paste a lead exactly as your CRM sends it. You'll see what we read and how the AI will open the call.</p>
+        <textarea id="sample">{
+  "name": "Rahul Sharma",
+  "phone": "9876543210",
+  "email": "rahul@example.com",
+  "course": "Salesforce Developer",
+  "lead_id": "CRM-1042"
+}</textarea>
+        <div class="row" style="margin-top:10px"><button class="ghost" id="previewBtn">Check sample</button></div>
+        <div id="previewOut"></div>
+
+        <h3 style="font-size:15px;margin:24px 0 8px">Recent CRM calls</h3>
+        <div class="tablewrap"><table><thead><tr><th>Lead</th><th>Status</th><th>Attempts</th><th>Result</th><th>Requested</th></tr></thead><tbody id="reqRows"><tr><td colspan="5" class="note">No calls yet.</td></tr></tbody></table></div>
+
+        <details style="margin-top:20px">
+          <summary>For developers: request format and verifying results</summary>
+          <pre id="devCurl"></pre>
+          <p class="note">Every result we send includes <code>X-QwickCall-Signature: sha256=…</code>, an HMAC-SHA256 of <code>"&lt;X-QwickCall-Timestamp&gt;.&lt;raw body&gt;"</code> with your secret.</p>
+<pre>import hmac, hashlib
+expected = "sha256=" + hmac.new(SECRET.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256).hexdigest()
+valid = hmac.compare_digest(expected, request.headers["X-QwickCall-Signature"])</pre>
+        </details>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Features</h2>
+      <p class="sub">Need something that isn't enabled? Contact the QwickCall team from here and we'll review it.</p>
+      <div id="features" style="margin-top:8px"></div>
+    </section>
+
+    <section class="card">
+      <h2>Your requests</h2>
+      <div class="tablewrap"><table><thead><tr><th>Feature</th><th>Status</th><th>Sent</th></tr></thead><tbody id="myReqs"><tr><td colspan="3" class="note">No requests yet.</td></tr></tbody></table></div>
+    </section>
+  </div>
+</div>
+<script>
+const KEYS=["qwickcall_token","qwickcall_admin_token","qwickcall_reseller_token"];
+function token(){for(const k of KEYS){try{const v=sessionStorage.getItem(k)||localStorage.getItem(k);if(v)return v}catch(e){}}return null}
+function claims(t){try{return JSON.parse(atob(t.split(".")[1].replace(/-/g,"+").replace(/_/g,"/")))}catch(e){return{}}}
+const T=token(),C=T?claims(T):{};
+const TENANT=new URLSearchParams(location.search).get("tenant_id")||C.tenant_id||"";
+const $=id=>document.getElementById(id);
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function toast(m){const d=document.createElement("div");d.className="toast";d.textContent=m;document.body.appendChild(d);setTimeout(()=>d.remove(),2600)}
+async function api(path,opt={}){
+  const sep=path.includes("?")?"&":"?";const q=TENANT&&C.role!=="tenant"?`${sep}tenant_id=${encodeURIComponent(TENANT)}`:"";
+  const r=await fetch(path+q,{...opt,headers:{"Content-Type":"application/json",Authorization:`Bearer ${T}`,...(opt.headers||{})}});
+  let body=null;try{body=await r.json()}catch(e){}
+  if(!r.ok){const d=body&&body.detail;throw new Error(typeof d==="string"?d:(d&&d.message)||`Request failed (${r.status})`)}
+  return body}
+let CAT={features:{},limits:{}},ENT=null;
+function fmtLimit(v){return v===null||v===undefined?"Unlimited":v}
+function renderPlan(e){
+  ENT=e;CAT=e.catalog;$("planName").textContent=e.plan_label+" plan";
+  $("meters").innerHTML=Object.entries(CAT.limits).map(([k,m])=>{
+    const lim=e.limits[k],used=e.usage[k]??0,pct=lim?Math.min(100,Math.round(used/lim*100)):0;
+    return `<div class="meter"><div class="label">${esc(m.label)}</div><div class="val">${esc(used)} <span class="note" style="font-size:14px;font-weight:500">/ ${esc(fmtLimit(lim))}</span></div>${lim?`<div class="bar"><i class="${pct>=100?"full":""}" style="width:${pct}%"></i></div>`:""}${lim!==null&&used>=lim&&lim!==undefined?`<div class="row" style="margin-top:8px"><button class="ghost" data-request="${k}" data-limit="1" style="padding:5px 10px;font-size:13px">Request more</button></div>`:""}</div>`}).join("");
+  $("features").innerHTML=Object.entries(CAT.features).map(([k,f])=>{const on=e.features[k];
+    return `<div class="feat"><div><div class="name">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>${on?'<span class="pill ok">Included</span>':`<div style="text-align:right"><div class="note" style="margin-bottom:6px">Contact the QwickCall team for this feature</div><button class="ghost" data-request="${k}">Contact QwickCall team</button></div>`}</div>`}).join("");
+  const crmOn=e.features.crm_webhook;$("crmLocked").classList.toggle("hidden",crmOn);$("crmBody").classList.toggle("hidden",!crmOn);
+}
+async function loadCrm(){
+  const s=await api("/api/v1/crm/settings");
+  $("baseUrl").textContent=s.webhook_url;$("cbUrl").value=s.callback_url||"";$("winStart").value=s.call_window_start;$("winEnd").value=s.call_window_end;
+  $("maxAtt").value=String(s.max_attempts);$("retryMin").value=s.retry_minutes;
+  $("hasSecret").classList.toggle("hidden",!s.has_secret);$("noSecret").classList.toggle("hidden",s.has_secret);
+  $("rotateBtn").textContent=s.has_secret?"Generate new webhook":"Generate webhook";
+  $("devCurl").textContent=`curl -X POST "${s.webhook_url}?token=YOUR_SECRET" \\\n  -H "Content-Type: application/json" \\\n  -d '{"name":"Rahul Sharma","phone":"9876543210","course":"Salesforce Developer","lead_id":"CRM-1042"}'`;
+  loadRequests();
+}
+async function loadRequests(){
+  try{const r=await api("/api/v1/crm/requests?limit=15");
+    if(!r.requests.length)return;
+    const cls={completed:"ok",queued:"warn",dialing:"warn",in_progress:"warn",no_answer:"bad",failed:"bad",cancelled:"bad"};
+    $("reqRows").innerHTML=r.requests.map(q=>`<tr><td><strong>${esc(q.lead_name||"—")}</strong><div class="note">${esc(q.phone)}</div></td><td><span class="pill ${cls[q.status]||""}">${esc(q.status.replace("_"," "))}</span>${q.last_error&&q.status!=="completed"?`<div class="note">${esc(q.last_error)}</div>`:""}</td><td>${esc(q.attempts)}/${esc(q.max_attempts)}</td><td class="note">${esc((q.result&&q.result.summary)||"")}</td><td class="note">${esc((q.created_at||"").slice(0,16).replace("T"," "))}</td></tr>`).join("")}catch(e){}
+}
+async function loadMyReqs(){
+  try{const r=await api("/api/v1/tenant/feature-requests");if(!r.requests.length)return;
+    const cls={approved:"ok",pending:"warn",rejected:"bad"};
+    $("myReqs").innerHTML=r.requests.map(q=>`<tr><td>${esc(q.label)}${q.requested_value?` → ${esc(q.requested_value)}`:""}</td><td><span class="pill ${cls[q.status]}">${esc(q.status)}</span></td><td class="note">${esc((q.created_at||"").slice(0,10))}</td></tr>`).join("")}catch(e){}
+}
+document.addEventListener("click",async ev=>{
+  const b=ev.target.closest("button");if(!b)return;
+  if(b.dataset.copy){navigator.clipboard.writeText($(b.dataset.copy).textContent).then(()=>toast("Copied"));return}
+  if(b.dataset.request){
+    const key=b.dataset.request;let value=null;
+    if(b.dataset.limit){value=prompt("How many do you need?");if(value===null)return}
+    const note=prompt("Anything the QwickCall team should know? (optional)")??"";
+    b.disabled=true;
+    try{const r=await api("/api/v1/tenant/feature-requests",{method:"POST",body:JSON.stringify({feature:key,requested_value:value,note})});
+      toast(r.duplicate?"The QwickCall team already has your request":"Sent to the QwickCall team");b.textContent="Request sent";loadMyReqs()}
+    catch(e){toast(e.message);b.disabled=false}
+  }
+});
+$("rotateBtn").onclick=async()=>{
+  if($("rotateBtn").textContent.includes("new")&&!confirm("Generate a new webhook? The current one will stop working immediately, so you'll need to update your CRM."))return;
+  try{const r=await api("/api/v1/crm/settings/rotate-secret",{method:"POST"});
+    $("fullUrl").textContent=r.webhook_url;$("secretVal").textContent=r.secret;$("secretBox").classList.remove("hidden");
+    $("noSecret").classList.add("hidden");$("hasSecret").classList.add("hidden");$("rotateBtn").textContent="Generate new webhook"}
+  catch(e){toast(e.message)}
+};
+$("saveCrm").onclick=async()=>{
+  $("cbStatus").textContent="";
+  try{await api("/api/v1/crm/settings",{method:"PUT",body:JSON.stringify({callback_url:$("cbUrl").value.trim(),call_window_start:$("winStart").value,call_window_end:$("winEnd").value,max_attempts:+$("maxAtt").value,retry_minutes:+$("retryMin").value})});toast("Saved")}
+  catch(e){$("cbStatus").textContent=e.message}
+};
+$("testCb").onclick=async()=>{$("cbStatus").textContent="Sending…";try{const r=await api("/api/v1/crm/settings/test-callback",{method:"POST"});$("cbStatus").textContent="Result: "+r.delivery}catch(e){$("cbStatus").textContent=e.message}};
+$("previewBtn").onclick=async()=>{
+  let payload;try{payload=JSON.parse($("sample").value)}catch(e){$("previewOut").innerHTML='<div class="alert bad">That isn\'t valid JSON.</div>';return}
+  try{const r=await api("/api/v1/crm/preview",{method:"POST",body:JSON.stringify({payload})});
+    $("previewOut").innerHTML=r.leads.map(l=>`<div class="alert ${l.callable?"ok":"bad"}">${l.callable?`<strong>Ready to call ${esc(l.phone)}</strong>`:"<strong>No valid phone number found.</strong> Check the phone field, or ask us to map your CRM's field name."}
+      <div style="margin-top:6px;color:var(--text)">Name: ${esc(l.name||"—")} · Interest: ${esc(l.interest||"—")} · CRM ID: ${esc(l.external_id||"—")}${l.notes?` · Notes: ${esc(l.notes)}`:""}</div>
+      ${l.callable?`<div style="margin-top:6px;color:var(--text)">The AI will open with: <em>"${esc(l.opening_line)}"</em></div>`:""}</div>`).join("")}
+  catch(e){$("previewOut").innerHTML=`<div class="alert bad">${esc(e.message)}</div>`}
+};
+(async()=>{
+  if(!T||(!C.tenant_id&&!TENANT)){$("signin").classList.remove("hidden");$("who").textContent="Not signed in";return}
+  try{const e=await api("/api/v1/tenant/entitlements");$("who").textContent=`Account: ${e.tenant_id}`;renderPlan(e);$("app").classList.remove("hidden");
+    if(e.features.crm_webhook)loadCrm();loadMyReqs()}
+  catch(e){$("signin").classList.remove("hidden");$("signin").querySelector("p").textContent=e.message}
+})();
+</script>
+</body>
+</html>

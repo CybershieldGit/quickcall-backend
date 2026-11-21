@@ -318,15 +318,19 @@ class AsteriskSipClient:
                         _log_sip(f"❌ [AsteriskSIP] Error processing SIP message: {e}")
                         import traceback
                         _log_sip(traceback.format_exc())
+            except Exception as loop_err:
+                _log_sip(f"[AsteriskSIP] WebSocket loop exception: {loop_err}")
+                raise
             finally:
                 rereg_task.cancel()
                 self.is_registered = False
-                for pc in list(self.calls.values()):
+                for pc in list(self.active_calls.values()):
                     try:
                         asyncio.create_task(pc.close())
                     except Exception:
                         pass
-                self.calls.clear()
+                self.active_calls.clear()
+                self.outbound_calls.clear()
                 self._fastapi_bridges.clear()
 
     async def _handle_sip_message(self, raw_text: str):
@@ -371,7 +375,8 @@ class AsteriskSipClient:
                         call_id=call_id,
                         cseq=ob["cseq"],
                         from_tag=ob["from_tag"],
-                        auth_header=auth_header
+                        auth_header=auth_header,
+                        ws_instance=self._ws_instance
                     )
                     _log_sip(f"[AsteriskSIP] Sent authenticated INVITE for outbound call {call_id} to {ob['dial_target']}")
                     await self.ws.send(inv_auth)
@@ -1013,7 +1018,9 @@ class AsteriskSipClient:
                             frame.sample_rate = 8000
                         resampled = resampler.resample(frame)
                         for r_frame in resampled:
-                            raw_pcm = bytes(r_frame.planes[0])
+                            # to_ndarray() returns exactly samples*2 bytes; bytes(plane) can include PyAV's
+                            # alignment padding, which injected junk samples into the audio STT and VAD see.
+                            raw_pcm = r_frame.to_ndarray().tobytes()
                             payload = base64.b64encode(raw_pcm).decode("utf-8")
                             await ws.send(json.dumps({
                                 "event": "media",
@@ -1042,11 +1049,13 @@ class AsteriskSipClient:
     async def make_outbound_call(
         self,
         target_phone: str,
-        tenant_id: str = "idigitalstudies",
-        caller_id: Optional[str] = None
+        tenant_id: str = "cloudintellect",
+        caller_id: Optional[str] = None,
+        call_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         Initiates an outbound SIP call via RP Digital Asterisk PBX with WebRTC AI voice bridge.
+        call_context (e.g. CRM lead details) is handed to the voice agent when the call connects.
         """
         if not self.ws or not self.is_running or not self.is_registered:
             raise RuntimeError(f"RP Digital Asterisk client ({self.username}) is not currently registered.")
@@ -1070,6 +1079,10 @@ class AsteriskSipClient:
             dial_target = clean_target.lstrip("+")
 
         call_id = f"sip_out_{uuid.uuid4().hex[:12]}"
+        if call_context:
+            # Registered before dialing so it is guaranteed to be there when the callee answers
+            from app.services.integrations.crm import register_call_context
+            register_call_context(call_id, call_context)
         from_tag = uuid.uuid4().hex[:8]
         from_did = caller_id or self.did_number or self.username or "+917935486072"
         answered_event = asyncio.Event()
@@ -1144,7 +1157,8 @@ class AsteriskSipClient:
             sdp_offer=sdp_offer,
             call_id=call_id,
             cseq=1,
-            from_tag=from_tag
+            from_tag=from_tag,
+            ws_instance=self._ws_instance
         )
         await self.ws.send(invite_msg)
         _log_sip(f"[AsteriskSIP] Sent initial SIP INVITE for {dial_target} (Call-ID: {call_id})")

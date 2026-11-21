@@ -27,7 +27,7 @@ def log_call_start(call_id: str, tenant_id: str, caller_number: str, agent_id: O
         try:
             with sync_engine.connect() as conn:
                 # Ensure tenant exists to satisfy foreign key constraint
-                b_name = "iDigitalStudies" if tenant_id == "idigitalstudies" else (
+                b_name = "Cloud Intellect" if tenant_id == "cloudintellect" else (
                     "Phono Tel" if tenant_id == "phonotel" else f"Tenant ({tenant_id})"
                 )
                 conn.execute(
@@ -334,8 +334,12 @@ def log_call_end(call_id: str, outcome_tag: str, transferred: bool):
         except Exception as e:
             print(f"[Call End DB/Billing Error] {e}")
         try:
-            from app.core.summarizer import generate_executive_summary
-            generate_executive_summary(call_id=call_id, outcome=outcome_tag)
+            # Exactly one summary per call: only the log_call_end that wins the end_time claim gets here.
+            # Uses the in-memory conversation (DB transcript writes may still be queued) and the call's real tenant.
+            from app.services.telemetry.summarizer import schedule_executive_summary
+            from app.core.session_store import get_session
+            sess = get_session(call_id) or {}
+            schedule_executive_summary(call_id, outcome=outcome_tag, tenant_id=sess.get("tenant_id"), history=sess.get("history"))
         except Exception as e:
             print(f"[Auto-Summary Error on Call End] {e}")
     submit_bg_db(_do)

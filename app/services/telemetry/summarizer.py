@@ -1,9 +1,7 @@
 """
 Executive Summarizer Service
 Produces structured briefing notes, caller sentiment, and action items via Groq.
-Models:
-- Primary: llama-3.3-70b-versatile
-- Fallback: llama-3.1-8b-instant
+Runs off the event loop (schedule_executive_summary) on models chosen to spare the live-call rate budget.
 """
 import json
 import re
@@ -15,13 +13,58 @@ from sqlalchemy import text
 from app.config import settings
 from app.db.session import sync_engine
 
-PRIMARY_SUMMARY_MODEL = "qwen/qwen3.8-27b"
-FALLBACK_SUMMARY_MODEL = "openai/gpt-oss-120b"
+import concurrent.futures
+
+# Summaries run after the call. Groq rate limits are per model, so they start on a model the live voice path
+# doesn't lead with; otherwise every finished call ate the token budget of the calls still in progress.
+SUMMARY_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+PRIMARY_SUMMARY_MODEL, FALLBACK_SUMMARY_MODEL = SUMMARY_MODELS[0], SUMMARY_MODELS[1]
+
+_SUMMARY_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="call_summary")
+
+
+def schedule_executive_summary(call_id: str, outcome: str = "completed", tenant_id: Optional[str] = None,
+                               history: Optional[List[Dict[str, str]]] = None):
+    """
+    Fire-and-forget summary for the end of a live call. generate_executive_summary is fully synchronous
+    (DB reads, LLM calls, DB writes); calling it inline from the async stream handlers froze the event loop,
+    and with it the audio of every other call in progress, for one to several seconds.
+    """
+    hist = [dict(h) for h in (history or [])] or None
+
+    def _run():
+        res = None
+        try:
+            res = generate_executive_summary(call_id, tenant_id=tenant_id or _tenant_for_call(call_id), history=hist, outcome=outcome)
+        except Exception as e:  # noqa: BLE001
+            print(f"[Summary] Background summary failed for {call_id}: {e}")
+        try:
+            # Calls placed from a CRM webhook: store the result and POST it back to the client's CRM
+            from app.services.integrations.crm import finalize_call
+            finalize_call(call_id, res or {}, hist, outcome)
+        except Exception as e:  # noqa: BLE001
+            print(f"[CRM] Result delivery failed for {call_id}: {e}")
+
+    try:
+        _SUMMARY_EXECUTOR.submit(_run)
+    except Exception as e:  # noqa: BLE001
+        print(f"[Summary] Could not schedule summary for {call_id}: {e}")
+
+
+def _tenant_for_call(call_id: str) -> str:
+    try:
+        with sync_engine.connect() as conn:
+            row = conn.execute(text("SELECT tenant_id FROM calls WHERE call_id = :cid"), {"cid": call_id}).fetchone()
+            if row and row[0]:
+                return row[0]
+    except Exception:
+        pass
+    return "cloudintellect"
 
 
 def generate_executive_summary(
     call_id: str,
-    tenant_id: str = "idigitalstudies",
+    tenant_id: str = "cloudintellect",
     history: Optional[List[Dict[str, str]]] = None,
     outcome: str = "completed"
 ) -> Dict[str, Any]:
@@ -59,8 +102,13 @@ def generate_executive_summary(
     else:
         dialogue_text = "\n".join([f"{'Caller' if t.get('role') == 'user' else 'AI Agent'}: {t.get('content', '')}" for t in conv_history])
 
+        try:
+            from app.services.tenant.tenant_service import load_tenant_config
+            _biz = (load_tenant_config(tenant_id) or {}).get("business_name") or "the business"
+        except Exception:
+            _biz = "the business"
         system_prompt = (
-            "You are an expert admissions & customer intelligence analyst for iDigitalStudies (IDS).\n"
+            f"You are an expert admissions & customer intelligence analyst for {_biz}.\n"
             "Your job is to analyze the phone conversation transcript between an AI admissions advisor and a prospective student/caller.\n"
             "Produce an actionable, high-clarity Executive Briefing Note so that human admissions counselors and managers can immediately understand the caller's concern and take the right next steps without listening to the audio.\n\n"
             "You MUST respond ONLY with valid JSON in this exact structure:\n"
@@ -77,8 +125,9 @@ def generate_executive_summary(
 
         res = None
         if settings.GROQ_API_KEY:
-            client = Groq(api_key=settings.GROQ_API_KEY)
-            for model_name in [PRIMARY_SUMMARY_MODEL, FALLBACK_SUMMARY_MODEL, "openai/gpt-oss-20b"]:
+            from app.services.ai.llm_service import _groq_model_kwargs
+            client = Groq(api_key=settings.GROQ_API_KEY, max_retries=1, timeout=20.0)
+            for model_name in SUMMARY_MODELS:
                 try:
                     resp = client.chat.completions.create(
                         model=model_name,
@@ -87,8 +136,8 @@ def generate_executive_summary(
                             {"role": "user", "content": user_prompt}
                         ],
                         temperature=0.2,
-                        max_tokens=350,
-                        response_format={"type": "json_object"}
+                        response_format={"type": "json_object"},
+                        **_groq_model_kwargs(model_name, 450),
                     )
                     raw_content = resp.choices[0].message.content.strip()
                     res = json.loads(raw_content)

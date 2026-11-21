@@ -179,6 +179,10 @@ def _authenticate_principal(
                 {"k": x_api_key.strip()}
             ).fetchone()
             if row and row[2] == "active":
+                from app.services.tenant.entitlements import feature_enabled
+                if not feature_enabled(row[0], "api_access"):
+                    raise HTTPException(status_code=403, detail="API key access is not enabled on your plan. "
+                                        "Use the dashboard, or request API access from your account manager.")
                 return {"tenant_id": row[0], "business_name": row[1], "role": "tenant", "is_admin": False}
     return None
 

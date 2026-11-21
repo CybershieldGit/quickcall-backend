@@ -129,6 +129,7 @@ def is_safe_external_url(url: str) -> bool:
         return False
 
 
+from app.services.tenant import entitlements as ent
 router = APIRouter(prefix="/api/v1/tenant", tags=["Tenant SaaS Portal"])
 
 
@@ -343,6 +344,9 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
         )
         conn.commit()
 
+    # New clients start on their plan's limits (existing clients stay "legacy" until the admin assigns a plan)
+    ent.assign_plan_for_new_tenant(tenant_id, plan, updated_by="self-signup")
+
     return {
         "status": "success",
         "message": f"Tenant '{business_name}' successfully provisioned with DID-assigned UID!",
@@ -448,6 +452,8 @@ def upload_knowledge_pdf(
     and stores them strictly isolated under this tenant_id in pgvector.
     """
     tenant_id = resolve_tenant_scope(auth, tenant_id)
+    if not auth.get("is_admin"):
+        ent.require_capacity(tenant_id, "max_knowledge_sources", ent.count(tenant_id, "max_knowledge_sources"))
     slot = re.sub(r"[^A-Za-z0-9 _\-]", "", slot or "slot1")[:40] or "slot1"
     content = _read_pdf_upload(file)
 
@@ -516,6 +522,8 @@ def scrape_website_knowledge(req: WebsiteScrapeRequest, auth: Dict[str, Any] = D
     and indexes them into the tenant's RAG knowledge base.
     """
     tenant_id = resolve_tenant_scope(auth, req.tenant_id)
+    if not auth.get("is_admin"):
+        ent.require_capacity(tenant_id, "max_knowledge_sources", ent.count(tenant_id, "max_knowledge_sources"))
     url = req.website_url.strip()
     if not url.startswith("http://") and not url.startswith("https://"):
         url = "https://" + url
@@ -687,6 +695,8 @@ def update_telephony_settings(req: TelephonySettingsRequest, auth: Dict[str, Any
     tenant_id = resolve_tenant_scope(auth, req.tenant_id)
     if req.telephony_mode not in ("master_pool", "byoc", "sip_trunk"):
         raise HTTPException(status_code=400, detail="telephony_mode must be 'master_pool', 'byoc', or 'sip_trunk'.")
+    if req.telephony_mode in ("byoc", "sip_trunk") and not auth.get("is_admin"):
+        ent.require_feature(tenant_id, "byoc")
     
     valid_esc = None
     if req.escalation_number:
@@ -1211,6 +1221,8 @@ def assign_virtual_number(req: AssignNumberRequest, auth: Dict[str, Any] = Depen
     vendor = req.vendor or ("rpdigital" if "731" in clean_num or len(clean_num) <= 6 else "exotel")
     tenant_id = resolve_tenant_scope(auth, req.tenant_id)
     is_admin = bool(auth.get("is_admin"))
+    if not is_admin:
+        ent.require_capacity(tenant_id, "max_phone_numbers", ent.count(tenant_id, "max_phone_numbers"))
 
     with sync_engine.connect() as conn:
         # Verify tenant exists
@@ -1368,6 +1380,10 @@ def create_tenant_agent(tenant_id: str, req: AgentCreateRequest, auth: Dict[str,
         if not t_row:
             raise HTTPException(status_code=404, detail="Tenant not found.")
         actual_tid = t_row[0]
+        if not auth.get("is_admin"):
+            n_agents = conn.execute(text("SELECT COUNT(*) FROM agents WHERE tenant_id = :tid AND is_active = true"),
+                                    {"tid": actual_tid}).scalar() or 0
+            ent.require_capacity(actual_tid, "max_agents", int(n_agents))
 
         if req.is_default:
             conn.execute(
