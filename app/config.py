@@ -104,10 +104,10 @@ class Settings:
     IS_PRODUCTION: bool = os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod")
 
     # STT & TTS Configuration
-    # Deepgram is default for development & testing; Sarvam AI is default for production
-    _default_tts: str = "sarvam" if os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod") else "deepgram"
+    # Edge-TTS (en-IN-NeerjaNeural) is the default TTS across development and production
+    _default_tts: str = "edge-tts"
     STT_ENGINE: str = os.getenv("STT_ENGINE", "sarvam")  # sarvam, deepgram
-    TTS_ENGINE: str = os.getenv("TTS_ENGINE", _default_tts).lower()  # deepgram (dev/test), sarvam (production), edge-tts, elevenlabs
+    TTS_ENGINE: str = os.getenv("TTS_ENGINE", _default_tts).lower()  # edge-tts, sarvam, elevenlabs
     EDGE_TTS_VOICE_EN: str = os.getenv("EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
     EDGE_TTS_VOICE_HI: str = os.getenv("EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
     DEEPGRAM_VOICE_MODEL: str = os.getenv("DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
@@ -161,6 +161,12 @@ class Settings:
     # Wholesale & Margin Economics (INR per min)
     DEFAULT_WHOLESALE_RATE_PER_MIN: float = float(os.getenv("DEFAULT_WHOLESALE_RATE_PER_MIN", "3.00"))
     DEFAULT_DIRECT_RETAIL_RATE_PER_MIN: float = float(os.getenv("DEFAULT_DIRECT_RETAIL_RATE_PER_MIN", "5.00"))
+    # Credits (1 credit = ₹1) and Razorpay online recharge
+    RAZORPAY_KEY_ID: str = os.getenv("RAZORPAY_KEY_ID", "")
+    RAZORPAY_KEY_SECRET: str = os.getenv("RAZORPAY_KEY_SECRET", "")
+    RAZORPAY_WEBHOOK_SECRET: str = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
+    CREDIT_MIN_RECHARGE: float = float(os.getenv("CREDIT_MIN_RECHARGE", "100"))
+    CREDIT_MAX_RECHARGE: float = float(os.getenv("CREDIT_MAX_RECHARGE", "100000"))
     PLATFORM_BASE_COST_PER_MIN: float = float(os.getenv("PLATFORM_BASE_COST_PER_MIN", "2.00"))
 
     # Platform Owner / Admin Credentials
@@ -185,6 +191,10 @@ class Settings:
     SMTP_FROM_EMAIL: str = os.getenv("SMTP_FROM_EMAIL", "")
     SENDGRID_API_KEY: str = os.getenv("SENDGRID_API_KEY", "")
     SENDGRID_FROM_EMAIL: str = os.getenv("SENDGRID_FROM_EMAIL", "")
+
+    # Google service account (JSON text or a path to the JSON file) used by the workflow "Add row to Google Sheet"
+    # step. Clients share their sheet with this account's client_email; no per-client Google login is needed.
+    GOOGLE_SERVICE_ACCOUNT_JSON: str = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
 
     # Default Brochure Details
     DEFAULT_BROCHURE_URL: str = os.getenv("DEFAULT_BROCHURE_URL", "")

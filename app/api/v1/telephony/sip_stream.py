@@ -184,7 +184,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
         clean_text = clean_text_for_speech(text)
         active_lang = agent.session.get("language") if agent and hasattr(agent, "session") else None
-        cached = is_tts_cached(clean_text, target_sample_rate=8000, language_code=active_lang)
+        cached = is_tts_cached(clean_text, target_sample_rate=8000, language_code=active_lang,
+                               voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
         if call_id in SESSIONS:
             sess_data = SESSIONS[call_id]
             sess_data["tts_characters"] = sess_data.get("tts_characters", 0) + len(clean_text)
@@ -197,7 +198,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
         pacing_t0 = None
         chunk_idx = 0
         try:
-            async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang):
+            async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang,
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id")):
                 if current_gen != playback_generation:
                     break
                 chunk_idx += 1
@@ -267,7 +269,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
         filler_info = None
         if should_use_filler(caller_text, getattr(agent, "session", None)):
-            filler_info = get_conversational_filler(caller_text, getattr(agent, "session", None))
+            filler_info = get_conversational_filler(caller_text, getattr(agent, "session", None),
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
 
         has_filler = bool(filler_info)
         filler_word = filler_info[0] if filler_info else None
@@ -314,7 +317,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 if not clean_s:
                     return
                 active_lang = agent.session.get("language") if agent and hasattr(agent, "session") else None
-                cached = is_tts_cached(clean_s, target_sample_rate=8000, language_code=active_lang)
+                cached = is_tts_cached(clean_s, target_sample_rate=8000, language_code=active_lang,
+                               voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
                 if call_id in SESSIONS:
                     sess_data = SESSIONS[call_id]
                     sess_data["tts_characters"] = sess_data.get("tts_characters", 0) + len(clean_s)
@@ -324,7 +328,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                         sess_data["tts_billable_characters"] = sess_data.get("tts_billable_characters", 0) + len(clean_s)
                     SESSIONS[call_id] = sess_data
                 print(f"[SIPStream] Synthesizing sentence ({len(clean_s)} chars, cached={cached}, lang={active_lang}): '{clean_s[:50]}...'")
-                async for chunk in stream_synthesize_pcm(clean_s, target_sample_rate=8000, language_code=active_lang):
+                async for chunk in stream_synthesize_pcm(clean_s, target_sample_rate=8000, language_code=active_lang,
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id")):
                     if current_gen != playback_generation:
                         break
                     if my_started is not None and not my_started.is_set():
@@ -619,7 +624,11 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                     except Exception:
                         pass
 
-                tenant_id = data.get("tenant_id") or tenant_id or tid or "cloudintellect"
+                # Unknown DID: resolve_did_route already fell back to DEFAULT_TENANT_ID; if that's unset the call is
+                # refused by the wallet check below instead of being billed to an arbitrary (pilot) tenant.
+                tenant_id = data.get("tenant_id") or tenant_id or tid or settings.DEFAULT_TENANT_ID
+                if not tenant_id:
+                    print(f"[SIPStream] ⚠️ No tenant owns dialed number {called_phone!r} and DEFAULT_TENANT_ID is unset; refusing call {call_id}")
                 agent_id = data.get("agent_id") or agent_id or aid
                 call_connect_time = asyncio.get_event_loop().time()
 

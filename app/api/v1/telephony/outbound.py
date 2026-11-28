@@ -113,6 +113,8 @@ def trigger_exotel_outbound_call(target_number: str, tenant_id: str = "cloudinte
 import re
 
 _DIALABLE_RE = re.compile(r"^\+?[0-9]{10,15}$")
+_NON_CALL_SESSION_PREFIXES = ("sim_", "chat_", "wa_")
+_PHONE_KEY_RE = re.compile(r"^\+?[0-9]{6,15}$")
 
 @router.post("/outbound")
 @router.post("/make-call")
@@ -219,11 +221,16 @@ async def get_active_calls(
     for cid, sess in list(DISTRIBUTED_SESSIONS.items()):
         if not isinstance(sess, dict):
             continue
+        # The session store also holds web chat, WhatsApp and simulator sessions, plus caller-phone alias keys
+        # the Exotel path writes for transfer lookup; none of those are live phone calls.
+        if str(cid).startswith(_NON_CALL_SESSION_PREFIXES) or _PHONE_KEY_RE.match(str(cid)):
+            continue
         state = sess.get("state")
         if state in ("COMPLETED", "FAILED", "DISCONNECTED"):
             continue
         sess_tid = sess.get("tenant_id")
-        if target_tid and sess_tid and sess_tid not in tenant_alias_ids(target_tid):
+        # A session with no tenant must not appear in every tenant's list (it would expose caller numbers)
+        if target_tid and sess_tid not in tenant_alias_ids(target_tid):
             continue
         created_at = sess.get("created_at") or now
         dur = max(0.0, round(now - created_at, 1))

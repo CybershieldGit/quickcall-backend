@@ -168,7 +168,18 @@ def _authenticate_principal(
         if _is_admin_payload(payload):
             return {"role": "superadmin", "is_admin": True}
         if payload.get("role") == "tenant" and payload.get("tenant_id"):
-            return {"tenant_id": payload["tenant_id"], "role": "tenant", "is_admin": False}
+            tid = payload["tenant_id"]
+            try:
+                with sync_engine.connect() as conn:
+                    st = conn.execute(
+                        text("SELECT status FROM tenants WHERE tenant_id = :tid"),
+                        {"tid": tid},
+                    ).scalar()
+                if st in ("suspended", "terminated"):
+                    return None
+            except Exception:
+                pass
+            return {"tenant_id": tid, "role": "tenant", "is_admin": False}
         if payload.get("role") == "reseller" and payload.get("reseller_id"):
             return {"reseller_id": payload["reseller_id"], "role": "reseller", "is_admin": False}
 
@@ -232,11 +243,13 @@ def tenant_canonical_alias(tenant_id: str) -> str:
 
 
 def verify_tenant_access(requested_tenant_id: str, auth: Optional[Dict[str, Any]]) -> bool:
-    """Enforces strict BOLA/IDOR isolation: ensures caller has rights to the requested tenant."""
+    """Enforces strict BOLA/IDOR isolation: ensures caller has rights to the requested tenant.
+    SuperAdmins manage platform billing/plans via /api/v1/admin/* and cannot access personal tenant workspace data.
+    """
     if not auth or not requested_tenant_id:
         return False
     if auth.get("is_admin") or auth.get("role") == "superadmin":
-        return True
+        return False
     caller_tenant = auth.get("tenant_id")
     if caller_tenant:
         return requested_tenant_id in tenant_alias_ids(caller_tenant)

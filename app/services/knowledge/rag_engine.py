@@ -210,12 +210,15 @@ def rerank_chunks(query: str, candidate_chunks: List[Dict[str, Any]], top_k: int
     return reranked[:top_k]
 
 
-def warmup_rag(tenant_id: str = "cloudintellect"):
+def warmup_rag(tenant_id: str):
     """
     Pre-warm the embedding model, neural reranker, and cache all tenant chunks in RAM.
     Eliminates cold-start latency entirely during phone calls.
     """
     global _TENANT_CHUNKS_CACHE
+    if not tenant_id or not str(tenant_id).strip():
+        return
+    tenant_id = str(tenant_id).strip()
     print("🚀 Warming up RAG engine & Neural Re-ranker...")
     _get_embed_model()
     _get_reranker_model()
@@ -276,6 +279,9 @@ def search_knowledge(tenant_id: str, query: str, top_k: int = 4, candidate_pool_
     Returns the top_k most accurately grounded knowledge chunks.
     """
     global _TENANT_CHUNKS_CACHE
+    if not tenant_id or not str(tenant_id).strip():
+        return []
+    tenant_id = str(tenant_id).strip()
     chunks = _TENANT_CHUNKS_CACHE.get(tenant_id)
     if chunks is None:
         # Load cache if not already loaded
@@ -329,6 +335,9 @@ def get_tenant_knowledge_text(tenant_id: str) -> str:
     Operates in 0ms without loading heavy SentenceTransformer PyTorch models.
     """
     global _TENANT_TEXT_CACHE
+    if not tenant_id or not str(tenant_id).strip():
+        return ""
+    tenant_id = str(tenant_id).strip()
     if tenant_id in _TENANT_TEXT_CACHE and _TENANT_TEXT_CACHE[tenant_id] is not None:
         return _TENANT_TEXT_CACHE[tenant_id]
 

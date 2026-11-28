@@ -352,7 +352,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
         try:
             clean_text = clean_text_for_speech(text)
             active_lang = agent.session.get("language") if agent and hasattr(agent, "session") else None
-            cached = is_tts_cached(clean_text, target_sample_rate=8000, language_code=active_lang)
+            cached = is_tts_cached(clean_text, target_sample_rate=8000, language_code=active_lang,
+                               voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
             if call_id in SESSIONS:
                 sess_data = SESSIONS[call_id]
                 sess_data["tts_characters"] = sess_data.get("tts_characters", 0) + len(clean_text)
@@ -361,7 +362,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 else:
                     sess_data["tts_billable_characters"] = sess_data.get("tts_billable_characters", 0) + len(clean_text)
                 SESSIONS[call_id] = sess_data
-            async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang):
+            async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang,
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id")):
                 if current_gen != playback_generation:
                     break
                 await send_media_msg(chunk)  # aggregates into 100 ms messages + real-time pacing
@@ -499,7 +501,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 if not clean_s:
                     return
                 active_lang = agent.session.get("language") if agent and hasattr(agent, "session") else None
-                cached = is_tts_cached(clean_s, target_sample_rate=8000, language_code=active_lang)
+                cached = is_tts_cached(clean_s, target_sample_rate=8000, language_code=active_lang,
+                               voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
                 if call_id in SESSIONS:
                     sess_data = SESSIONS[call_id]
                     sess_data["tts_characters"] = sess_data.get("tts_characters", 0) + len(clean_s)
@@ -510,7 +513,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
                     SESSIONS[call_id] = sess_data
                 t_synth_start = time.perf_counter()
                 chunk_idx = 0
-                async for chunk in stream_synthesize_pcm(clean_s, target_sample_rate=8000, language_code=active_lang):
+                async for chunk in stream_synthesize_pcm(clean_s, target_sample_rate=8000, language_code=active_lang,
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id")):
                     if current_gen != playback_generation:
                         break
                     if chunk_idx == 0:
@@ -800,7 +804,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
 
         filler_info = None
         if should_use_filler(user_text, getattr(agent, "session", None)):
-            filler_info = get_conversational_filler(user_text, getattr(agent, "session", None))
+            filler_info = get_conversational_filler(user_text, getattr(agent, "session", None),
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
         CallMonitor.filler_event(bool(filler_info), filler_info[0] if filler_info else None, len(filler_info[1]) if filler_info else 0)
 
         await stream_and_play_turn(

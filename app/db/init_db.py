@@ -47,6 +47,11 @@ def init_database():
                 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS rate_per_min FLOAT DEFAULT 5.0;
                 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS wallet_balance FLOAT DEFAULT 500.0;
                 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255);
+                -- Model defaults are Python-side only; raw-SQL inserts left these NULL (shown as ₹500, billed as ₹0)
+                ALTER TABLE tenants ALTER COLUMN wallet_balance SET DEFAULT 0;
+                ALTER TABLE tenants ALTER COLUMN rate_per_min SET DEFAULT 5.0;
+                UPDATE tenants SET wallet_balance = 0 WHERE wallet_balance IS NULL;
+                UPDATE tenants SET rate_per_min = 5.0 WHERE rate_per_min IS NULL;
             """))
             conn.commit()
         print("✅ Schema migrations applied for agents, calls, and tenants tables.")
@@ -124,6 +129,15 @@ def init_database():
                         ON CONFLICT (number) DO NOTHING
                     """),
                     {"num": num, "vendor": vendor, "ext": ext}
+                )
+            # The platform's own line (default outbound caller ID) must never be claimable by a client
+            platform_dids = {"+917935486072", "08239"}
+            if settings.RPDIGITAL_DID_NUMBER:
+                platform_dids.add(settings.RPDIGITAL_DID_NUMBER.strip())
+            for num in platform_dids:
+                conn.execute(
+                    text("UPDATE phone_number_pool SET status = 'reserved' WHERE number = :num AND status = 'available'"),
+                    {"num": num}
                 )
             conn.commit()
         # Seed Default Agents for iDigital Studies (Admissions Counselor + Placement Counselor)

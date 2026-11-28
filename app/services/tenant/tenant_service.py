@@ -425,7 +425,7 @@ def check_tenant_wallet_balance(tenant_id: str, min_required: float = 15.0) -> T
             if status != "active":
                 return False, balance, f"Tenant account '{tid}' is currently {status}."
             if balance < min_required:
-                return False, balance, f"Insufficient wallet balance (₹{balance:.2f}). Minimum ₹{min_required:.2f} required."
+                return False, balance, f"Not enough credits ({balance:.2f}). At least {min_required:.0f} credits are needed to start a call. Please recharge."
             return True, balance, "OK"
     except Exception as e:
         # Fail closed: never place or accept billable calls when the balance can't be verified

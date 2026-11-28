@@ -28,6 +28,7 @@ FEATURES: Dict[str, Dict[str, str]] = {
     "whatsapp_brochure": {"label": "Brochure on WhatsApp", "desc": "AI sends the brochure on WhatsApp during the call"},
     "chat_widget": {"label": "Website chat widget", "desc": "AI chat on the client's website"},
     "whatsapp_bot": {"label": "WhatsApp chatbot", "desc": "AI replies to WhatsApp messages"},
+    "workflows": {"label": "Workflows", "desc": "Automate what happens after a lead or call: CRM, Google Sheets, email, WhatsApp, Slack"},
     "api_access": {"label": "API key access", "desc": "Use the QwickCall API with an API key"},
     "byoc": {"label": "Own carrier (BYOC)", "desc": "Connect the client's own telephony account"},
 }
@@ -62,7 +63,8 @@ PLAN_PRESETS: Dict[str, Dict[str, Any]] = {
         "limits": {"max_agents": 3, "max_phone_numbers": 2, "max_concurrent_calls": 5, "max_knowledge_sources": 100,
                    "max_outbound_calls_per_day": 200, "included_minutes": 2000},
         "features": {**{k: False for k in FEATURES}, "inbound_calls": True, "outbound_calls": True, "crm_webhook": True,
-                     "human_transfer": True, "email_brochure": True, "whatsapp_brochure": True, "chat_widget": True},
+                     "human_transfer": True, "email_brochure": True, "whatsapp_brochure": True, "chat_widget": True,
+                     "workflows": True},
     },
     "business": {
         "label": "Business",

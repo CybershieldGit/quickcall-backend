@@ -77,12 +77,23 @@ def _is_ids_tenant(tenant_id: str) -> bool:
 
 
 def _tenant_topic(tenant_id: str, config: Optional[Dict], lang: str) -> str:
-    """Spoken phrase for what this tenant's line is about (e.g. 'our Salesforce programs')."""
-    rules = (config or {}).get("business_rules", {}) or {}
+    """Spoken phrase for what this tenant's line is about (never leaks another tenant's domain)."""
+    cfg = config or {}
+    rules = cfg.get("business_rules", {}) or {}
     key = "topic_en" if (lang or "").startswith("en") else "topic_hi"
     if rules.get(key):
         return rules[key]
-    return "our Salesforce programs" if key == "topic_en" else "Salesforce courses"
+    tid = normalize_tenant_id(tenant_id)
+    if tid in ("cloudintellect", "ci"):
+        return "our Salesforce programs" if key == "topic_en" else "Salesforce courses"
+    if tid in ("idigitalstudies", "cl_idigitalstudie_82d5", "ids"):
+        return "our digital marketing courses" if key == "topic_en" else "digital marketing courses"
+    context_text = f"{cfg.get('business_name', '')} {cfg.get('persona', '')} {cfg.get('greeting', '')}".lower()
+    if "digital marketing" in context_text:
+        return "our digital marketing courses" if key == "topic_en" else "digital marketing courses"
+    if "salesforce" in context_text:
+        return "our Salesforce programs" if key == "topic_en" else "Salesforce courses"
+    return "our programs and services" if key == "topic_en" else "hamare programs aur services"
 
 
 def get_tenant_greeting(tenant_id: str, config: Optional[Dict] = None) -> str:
@@ -92,7 +103,7 @@ def get_tenant_greeting(tenant_id: str, config: Optional[Dict] = None) -> str:
         return custom_greeting.strip()
     b_name, advisor = _get_business_info(tenant_id, cfg)
     tid = normalize_tenant_id(tenant_id)
-    if tid in ("cloudintellect", "ci") or not tid or tid in ("default", "cl_idigitalstudie_82d5", "idigitalstudies"):
+    if tid in ("cloudintellect", "ci"):
         return "Hi, thanks for calling Cloud Intellect, this is Riya. How can I help you today?"
     return f"Hi, thanks for calling {b_name}, this is {advisor}. How can I help you today?"
 
@@ -123,8 +134,8 @@ def get_outbound_greeting(tenant_id: str, config: Optional[Dict], lead: Optional
 
 
 LANGUAGE_CONFIRMATIONS = {
-    "hi-IN": "Haan ji, bilkul! Hindi mein baat karte hain. Bataiye, Salesforce courses ke baare mein kya jaanna hai?",
-    "en-IN": "Of course, let's continue in English. What would you like to know about our Salesforce programs?"
+    "hi-IN": "Haan ji, bilkul! Hindi mein baat karte hain. Bataiye, kya jaanna chahenge?",
+    "en-IN": "Of course, let's continue in English. How can I help you today?"
 }
 
 INDIC_SCRIPTS = {

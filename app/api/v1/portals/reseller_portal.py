@@ -458,14 +458,12 @@ def topup_sub_client_wallet(tenant_id: str, req: SubClientTopupRequest, auth: Di
         if res.rowcount == 0:
             conn.rollback()
             raise HTTPException(status_code=404, detail="Client tenant not found.")
+        from app.services.tenant.credits import record as record_credits
+        new_bal = record_credits(conn, tenant_id, "topup", req.amount, note="Credits added by your partner",
+                                 actor=str(tenant_row[0] or "partner"))
         conn.commit()
 
-        new_bal = conn.execute(
-            text("SELECT wallet_balance FROM tenants WHERE tenant_id = :tid"),
-            {"tid": tenant_id}
-        ).scalar() or 0.0
-
-        return {"status": "success", "message": f"Added ₹{req.amount:.2f} to client balance.", "new_balance": round(new_bal, 2)}
+        return {"status": "success", "message": f"Added {req.amount:g} credits.", "new_balance": round(new_bal, 2)}
 
 
 # -----------------------------------------------------------------------------

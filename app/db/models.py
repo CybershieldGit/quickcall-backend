@@ -171,6 +171,36 @@ class BillingTransaction(Base):
     timestamp = Column(DateTime, default=datetime.utcnow)
 
 
+class CreditTransaction(Base):
+    """Every change to a client's credits (1 credit = ₹1): recharges, top-ups, call charges, adjustments."""
+    __tablename__ = "credit_transactions"
+
+    txn_id = Column(String(64), primary_key=True, default=lambda: uuid.uuid4().hex)
+    tenant_id = Column(String(64), ForeignKey("tenants.tenant_id"), nullable=False, index=True)
+    kind = Column(String(24), nullable=False)          # recharge, topup, call, adjustment, opening
+    credits = Column(Float, nullable=False)            # + added, - used
+    balance_after = Column(Float, nullable=False)
+    call_id = Column(String(64), nullable=True, index=True)
+    reference = Column(String(128), nullable=True)     # Razorpay payment id, etc.
+    note = Column(String(255), nullable=True)
+    actor = Column(String(128), nullable=True)         # who made the change (admin, partner, client, system)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
+class CreditOrder(Base):
+    """A Razorpay order for an online credit recharge. Credits are added once, when it is paid."""
+    __tablename__ = "credit_orders"
+
+    order_id = Column(String(64), primary_key=True)    # Razorpay order id
+    tenant_id = Column(String(64), ForeignKey("tenants.tenant_id"), nullable=False, index=True)
+    amount_inr = Column(Float, nullable=False)
+    status = Column(String(16), default="created")     # created, paid, failed
+    payment_id = Column(String(64), nullable=True)
+    created_by = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    paid_at = Column(DateTime, nullable=True)
+
+
 class CrmCallRequest(Base):
     """A call requested by a client's CRM via the CRM webhook; dialed by the CRM call worker."""
     __tablename__ = "crm_call_requests"
@@ -219,4 +249,51 @@ class FeatureRequest(Base):
     status = Column(String(16), default="pending", index=True)  # pending | approved | rejected
     decided_by = Column(String(255), nullable=True)
     decided_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Workflow(Base):
+    """A client's automation: one trigger (new lead / call ended) followed by a graph of steps."""
+    __tablename__ = "workflows"
+
+    workflow_id = Column(String(64), primary_key=True, default=lambda: f"wf_{uuid.uuid4().hex[:16]}", index=True)
+    tenant_id = Column(String(64), ForeignKey("tenants.tenant_id"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    enabled = Column(Boolean, default=False)
+    trigger_type = Column(String(32), nullable=False, index=True)   # trigger.lead_webhook | trigger.call_ended
+    graph = Column(JSONB, default=dict)                              # {"nodes": [...], "edges": [...]}, secrets encrypted
+    webhook_secret = Column(String(256), nullable=True)              # encrypted; authenticates the lead webhook
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class WorkflowRun(Base):
+    """One execution of a workflow for one lead/call. The graph is snapshotted so later edits don't break it."""
+    __tablename__ = "workflow_runs"
+
+    run_id = Column(String(64), primary_key=True, default=lambda: f"run_{uuid.uuid4().hex[:16]}", index=True)
+    workflow_id = Column(String(64), nullable=False, index=True)
+    tenant_id = Column(String(64), nullable=False, index=True)
+    status = Column(String(16), default="running", index=True)     # running | waiting | completed | failed
+    is_test = Column(Boolean, default=False)
+    graph = Column(JSONB, default=dict)
+    context = Column(JSONB, default=dict)                            # lead, call, business
+    pending = Column(JSONB, default=list)                            # [{"node": id, "due": iso, "wait_for": request_id}]
+    log = Column(JSONB, default=list)                                # [{"t", "node", "label", "status", "detail"}]
+    next_run_at = Column(DateTime, nullable=True, index=True)
+    locked_until = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class WorkflowWait(Base):
+    """A run paused on an AI call (crm_call_requests row) until that call reaches a final status."""
+    __tablename__ = "workflow_waits"
+
+    wait_id = Column(String(64), primary_key=True, default=lambda: f"ww_{uuid.uuid4().hex[:16]}")
+    request_id = Column(String(64), nullable=False, index=True)
+    run_id = Column(String(64), nullable=False, index=True)
+    node_id = Column(String(64), nullable=False)
+    outcome = Column(String(32), nullable=True)   # set when the call finishes: completed | no_answer | failed | cancelled
+    result = Column(JSONB, nullable=True)         # call result (summary, temperature, transcript...)
     created_at = Column(DateTime, default=datetime.utcnow)

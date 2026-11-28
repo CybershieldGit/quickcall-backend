@@ -13,24 +13,154 @@ from app.core.tts_engine import synthesize_pcm, chunk_pcm_audio, _detect_sarvam_
 # Pre-synthesized in-memory cache of 640-byte 8000Hz PCM chunks
 FILLER_AUDIO_CACHE: Dict[str, List[bytes]] = {}
 
-# Contextual filler groups:
-# 1. English Fillers (Categorized by conversational context)
-ENGLISH_FILLERS = [
-    "Sure,",
-    "Certainly,",
-    "Right,",
-    "Yes, absolutely,"
-]
+# Fillers by what the caller is doing, so the filler fits the moment instead of being random. Each intent has two
+# phrasings that alternate. Hinglish lines are gender-neutral, because the agent may be male or female.
+FILLERS_BY_INTENT: Dict[str, Dict[str, List[str]]] = {
+    # Caller shares their situation, background, preference or reason: "I have no interest in coding, that's why..."
+    "acknowledge": {"en": ["Understood.", "Got it."], "hi": ["Theek hai, samajh mein aaya.", "Ji, samajh mein aaya."]},
+    # Caller asks for a specific fact the agent has to look up: fees, dates, duration, timings, seats
+    "lookup": {"en": ["Let me check.", "One moment, let me check."], "hi": ["Ek second, dekhte hain.", "Ek minute, check karte hain."]},
+    # Caller is worried, confused or has a problem
+    "concern": {"en": ["I understand.", "I completely understand."], "hi": ["Ji, bilkul samajh mein aata hai.", "Aapki baat samajh mein aati hai."]},
+    # Caller asks the agent to do something: send, book, call back, share
+    "request": {"en": ["Sure.", "Of course."], "hi": ["Ji, zaroor.", "Ji, bilkul."]},
+    # Caller asks for an explanation: tell me about, how does, what will I learn
+    "explain": {"en": ["Okay.", "Alright."], "hi": ["Ji.", "Theek hai."]},
+}
 
-# 2. Hindi / Hinglish Fillers (Categorized by conversational context)
-HINDI_FILLERS = [
-    "Haanji,",
-    "Ji bilkul,",
-    "Ji zaroor,",
-    "Ji,"
-]
-
+ENGLISH_FILLERS = [f for v in FILLERS_BY_INTENT.values() for f in v["en"]]
+HINDI_FILLERS = [f for v in FILLERS_BY_INTENT.values() for f in v["hi"]]
 ALL_FILLERS = ENGLISH_FILLERS + HINDI_FILLERS
+
+# Example caller lines per intent, matched by meaning (sentence embeddings), not by exact words
+_INTENT_EXAMPLES: Dict[str, List[str]] = {
+    "acknowledge": [
+        "I have no interest in coding, that's why I am asking about the Salesforce course",
+        "I'm a fresher, I just finished my graduation",
+        "I currently work in sales and want to move into tech",
+        "I don't want to learn programming",
+        "I am from a non-technical background",
+        "I prefer weekend classes because I have a full-time job",
+        "my budget is limited right now",
+        "I already know Java and some SQL",
+        "I want to switch my career",
+        "mujhe coding mein interest nahi hai isliye pooch raha hoon",
+        "main abhi job kar raha hoon",
+    ],
+    "lookup": [
+        "what is the fee for the course",
+        "how long is the course",
+        "when does the next batch start",
+        "are seats still available",
+        "what are the class timings",
+        "is there an EMI option",
+        "what is the duration of the program",
+        "fees kitni hai",
+        "next batch kab start hoga",
+        "course kitne mahine ka hai",
+    ],
+    "concern": [
+        "I'm worried I won't get a job after the course",
+        "I'm confused about which course to choose",
+        "I had a bad experience with another institute",
+        "I'm not sure I will be able to manage it",
+        "my payment failed and money got deducted",
+        "I am scared it will be too difficult for me",
+        "mujhe darr hai ki job milegi ya nahi",
+    ],
+    "request": [
+        "can you send me the brochure",
+        "please call me back tomorrow",
+        "I want to book a demo class",
+        "share the details on WhatsApp",
+        "can you schedule a counselling session for me",
+        "brochure bhej dijiye",
+        "mujhe callback chahiye",
+    ],
+    "explain": [
+        "tell me about the Salesforce developer course",
+        "what will I learn in this program",
+        "how does the placement support work",
+        "what is Marketing Cloud",
+        "can you explain the syllabus",
+        "course ke baare mein bataiye",
+    ],
+}
+
+# Strong word signals, checked first (they also cover Hinglish, which the English embedding model handles less well)
+_INTENT_KEYWORDS: List[Tuple[str, re.Pattern]] = [
+    ("concern", re.compile(r"\b(worried|worry|scared|afraid|confused|not sure|problem|issue|failed|complain|darr|pareshan|tension|dikkat)\b", re.I)),
+    ("request", re.compile(r"\b(send|share|call me|callback|call back|book|schedule|bhej|bhejo|bhejiye)\b", re.I)),
+    ("lookup", re.compile(r"\b(fee|fees|cost|price|emi|duration|how long|how much|when does|timing|timings|seats?|kitn[aei]|kab)\b", re.I)),
+    ("acknowledge", re.compile(r"\b(i am|i'm|i have|i don't|i do not|i work|i prefer|i already|my background|that's why|because|isliye|main abhi|mujhe .* nahi)\b", re.I)),
+    ("explain", re.compile(r"\b(tell me about|explain|how does|what is|what will|syllabus|bataiye|batao)\b", re.I)),
+]
+
+_INTENT_VECS = None  # (labels, matrix) built once from _INTENT_EXAMPLES
+_MIN_SIMILARITY = 0.42
+
+
+def _intent_vectors():
+    global _INTENT_VECS
+    if _INTENT_VECS is None:
+        import numpy as np
+        from app.services.knowledge.rag_engine import embed_text
+        labels, rows = [], []
+        for intent, examples in _INTENT_EXAMPLES.items():
+            for ex in examples:
+                vec = embed_text(ex)
+                if vec:
+                    labels.append(intent)
+                    rows.append(vec)
+        _INTENT_VECS = (labels, np.array(rows, dtype="float64")) if rows else ([], None)
+    return _INTENT_VECS
+
+
+def classify_filler_intent(caller_text: str) -> Optional[str]:
+    """What the caller is doing, by meaning: acknowledge, lookup, concern, request or explain (None if unclear)."""
+    text = (caller_text or "").strip()
+    if not text:
+        return None
+    try:
+        import numpy as np
+        from app.services.knowledge.rag_engine import embed_text
+        labels, matrix = _intent_vectors()
+        if matrix is not None:
+            vec = embed_text(text)
+            if vec:
+                with np.errstate(all="ignore"):  # macOS Accelerate raises spurious matmul warnings; results are correct
+                    sims = matrix @ np.array(vec, dtype="float64")
+                best = int(sims.argmax())
+                if float(sims[best]) >= _MIN_SIMILARITY:
+                    # A clear word signal for a different intent wins only when the meaning match is weak
+                    kw = next((i for i, rx in _INTENT_KEYWORDS if rx.search(text)), None)
+                    if kw and kw != labels[best] and float(sims[best]) < 0.55:
+                        return kw
+                    return labels[best]
+    except Exception as e:
+        print(f"[Fillers] semantic intent failed, using keywords: {e}")
+    return next((i for i, rx in _INTENT_KEYWORDS if rx.search(text)), None)
+
+
+def choose_filler(caller_text: str, session: Optional[Dict] = None) -> Optional[str]:
+    """
+    The filler that fits this caller turn, or None. Gated by should_use_filler (never on greetings, yes/no, identity,
+    farewells or back-to-back turns), matched to the caller's intent and language, and never the same as last time.
+    """
+    if not should_use_filler(caller_text, session):
+        return None
+    intent = classify_filler_intent(caller_text)
+    if not intent:
+        return None
+    lang = (session.get("language") if session else None) or _detect_sarvam_language(caller_text)
+    options = FILLERS_BY_INTENT[intent]["hi" if (lang and lang.startswith("hi")) else "en"]
+    last = session.get("last_filler_word") if session else None
+    chosen = options[1] if options[0] == last and len(options) > 1 else options[0]
+    if session is not None:
+        session["last_filler_turn"] = session.get("turn_index", 0)
+        session["last_filler_word"] = chosen
+    return chosen
+
 
 PLEASANTRIES_AND_GREETINGS = {
     "hello", "hi", "hey", "namaste", "good morning", "good afternoon", "good evening",
@@ -67,6 +197,32 @@ async def warmup_fillers():
 
     await asyncio.gather(*[_warm_one(t) for t in ALL_FILLERS], return_exceptions=True)
     print(f"✨ Conversational fillers pre-warmed into memory: {len(FILLER_AUDIO_CACHE)} contextual fillers ready for 0ms playback.")
+
+    # Each agent speaks fillers in its own voice: warm those too (in the background, so startup isn't held up)
+    try:
+        from app.db.session import sync_engine
+        from sqlalchemy import text as _sql
+        from app.services.ai.tts_engine import resolve_agent_voice
+        with sync_engine.connect() as conn:
+            voices = {r[0] for r in conn.execute(_sql("SELECT DISTINCT voice_id FROM agents WHERE is_active = true")).fetchall()}
+        for v in voices:
+            if resolve_agent_voice(v):
+                _warm_voice_fillers_soon(v)
+    except Exception as e:
+        print(f"[Fillers] agent voice warmup skipped: {e}")
+
+    # Intent matching uses sentence embeddings; build them now so the first call doesn't pay for it
+    try:
+        await asyncio.to_thread(_intent_vectors)
+    except Exception as e:
+        print(f"[Fillers] intent embeddings warmup skipped: {e}")
+
+    # Browser test calls play fillers as MP3 in the development voice (Edge en-IN-NeerjaNeural); cache them too
+    try:
+        from app.api.v1.chat.demo_personas import warm_voice_cache
+        await warm_voice_cache(ALL_FILLERS, "en-IN")
+    except Exception as e:
+        print(f"[Fillers] browser filler audio warmup skipped: {e}")
 
 
 def should_use_filler(caller_text: str, session: Optional[Dict] = None) -> bool:
@@ -155,107 +311,57 @@ def should_use_filler(caller_text: str, session: Optional[Dict] = None) -> bool:
     return True
 
 
-def get_conversational_filler(caller_text: str, session: Optional[Dict] = None) -> Optional[Tuple[str, List[bytes]]]:
+def get_conversational_filler(caller_text: str, session: Optional[Dict] = None,
+                              voice_id: Optional[str] = None) -> Optional[Tuple[str, List[bytes]]]:
     """
-    Intelligently selects a context-appropriate, non-random filler word matched to:
-    1. Language: Hindi/Hinglish vs English
-    2. Intent:
-       - Confirmation / Possibility ("kya placement milega", "is there internship") -> "Ji bilkul," / "Yes, absolutely,"
-       - Inquiry / Explanation ("kaisa rehta hai", "tell me about") -> "Ji zaroor," / "Certainly,"
-       - Factual (Fees, Timings, Duration) -> "Haanji," / "Sure,"
-       - General -> "Haanji," / "Right,"
-    3. Anti-repetition: Never repeats the exact same filler word as the previous filler turn.
+    Phone calls: the intent-matched filler (see choose_filler) with its audio, ready to play at once, in the voice of
+    the agent on this call. If that voice's filler isn't cached yet it is synthesised in the background and this turn
+    goes without a filler, rather than speaking it in a different voice.
     """
-    if not FILLER_AUDIO_CACHE:
+    from app.services.ai.tts_engine import get_cached_pcm, resolve_agent_voice
+    if resolve_agent_voice(voice_id) is None and not FILLER_AUDIO_CACHE:
         return None
-
-    clean = caller_text.strip().lower()
-
-    # Determine caller language from session or text
-    lang = (session.get("language") if session else None) or _detect_sarvam_language(caller_text)
-    is_hindi = bool(lang and lang.startswith("hi"))
-
-    # Intent Detection:
-    # 1. Confirmation / Possibility / Verification
-    is_confirmation = any(pattern in clean for pattern in [
-        "kya ", "milega", "milti hai", "milta hai", "hoga", "hoti hai", "hote hain",
-        "kar sakte", "available hai", "possible hai", "provide karte", "guarantee",
-        "can i", "is there", "do you provide", "do you offer", "will i get", "is it possible",
-        "are there", "do you have"
-    ])
-
-    # 2. In-depth Inquiry / Explanation / Guidance
-    is_explanation = any(pattern in clean for pattern in [
-        "kaisa rehta hai", "kaise rehta hai", "kaise hota hai", "kaisa hota hai",
-        "bataiye", "bata sakte", "jaanna", "jaankari", "explain", "detail",
-        "tell me about", "could you explain", "what is included", "how does",
-        "how do you", "what topics", "can you share"
-    ])
-
-    # 3. Specific Factual / Operational (Fees, Timing, Location, Duration)
-    is_factual = any(pattern in clean for pattern in [
-        "fees", "fee", "kitna kharcha", "paise", "cost", "price", "emi",
-        "timing", "time", "kab se", "duration", "kitne mahine", "location", "address",
-        "how much", "what time", "how long", "where is"
-    ])
-
-    # Select contextual filler
-    if is_hindi:
-        if is_confirmation:
-            chosen = "Ji bilkul,"
-        elif is_explanation:
-            chosen = "Ji zaroor,"
-        elif is_factual:
-            chosen = "Haanji,"
-        else:
-            chosen = "Haanji,"
+    chosen = choose_filler(caller_text, session)
+    if not chosen:
+        return None
+    if resolve_agent_voice(voice_id) is None:
+        chunks = FILLER_AUDIO_CACHE.get(chosen, [])
     else:
-        if is_confirmation:
-            chosen = "Yes, absolutely,"
-        elif is_explanation:
-            chosen = "Certainly,"
-        elif is_factual:
-            chosen = "Sure,"
-        else:
-            chosen = "Sure,"
+        chunks = get_cached_pcm(chosen, 8000, voice_id) or []
+        if not chunks:
+            _warm_voice_fillers_soon(voice_id)
+    return (chosen, chunks) if chunks else None
 
-    # Anti-repetition: If this filler matches the previous filler word, alternate to a natural synonym
-    last_word = session.get("last_filler_word") if session else None
-    if last_word and last_word == chosen:
-        if is_hindi:
-            alternates = {
-                "Ji bilkul,": "Haanji,",
-                "Ji zaroor,": "Haanji,",
-                "Haanji,": "Ji zaroor,",
-                "Ji,": "Haanji,"
-            }
-            chosen = alternates.get(chosen, "Haanji,")
-        else:
-            alternates = {
-                "Yes, absolutely,": "Certainly,",
-                "Certainly,": "Sure,",
-                "Sure,": "Certainly,",
-                "Right,": "Sure,"
-            }
-            chosen = alternates.get(chosen, "Sure,")
 
-    # Fallback if chosen is not in cache
-    if chosen not in FILLER_AUDIO_CACHE:
-        fallback_pool = HINDI_FILLERS if is_hindi else ENGLISH_FILLERS
-        for alt in fallback_pool:
-            if alt in FILLER_AUDIO_CACHE:
-                chosen = alt
-                break
+_WARMING_VOICES: set = set()
 
-    chunks = FILLER_AUDIO_CACHE.get(chosen, [])
-    if not chunks:
-        return None
 
-    if session:
-        session["last_filler_turn"] = session.get("turn_index", 0)
-        session["last_filler_word"] = chosen
+async def warm_fillers_for_voice(voice_id: str) -> None:
+    """Synthesise every filler in one agent voice into the TTS cache (phone audio)."""
+    from app.services.ai.tts_engine import stream_synthesize_pcm
+    for text in ALL_FILLERS:
+        try:
+            async for _ in stream_synthesize_pcm(text, target_sample_rate=8000, voice_id=voice_id):
+                pass
+        except Exception as e:
+            print(f"[Fillers] warm '{text}' in {voice_id} failed: {e}")
 
-    return (chosen, chunks)
+
+def _warm_voice_fillers_soon(voice_id: str) -> None:
+    if voice_id in _WARMING_VOICES:
+        return
+    _WARMING_VOICES.add(voice_id)
+
+    async def run():
+        try:
+            await warm_fillers_for_voice(voice_id)
+        finally:
+            _WARMING_VOICES.discard(voice_id)
+
+    try:
+        asyncio.get_running_loop().create_task(run())
+    except RuntimeError:
+        _WARMING_VOICES.discard(voice_id)
 
 
 def strip_duplicate_filler(reply: str) -> str:
@@ -263,8 +369,12 @@ def strip_duplicate_filler(reply: str) -> str:
     Strips leading duplicate filler words or introductory phrases from the beginning of the LLM response
     so the filler word and the LLM body flow smoothly without awkward stuttering or repetition.
     """
+    # Only a stand-alone opener (followed by a comma, full stop, exclamation or dash) is removed, so a sentence like
+    # "I understand the worry; ..." is left intact
     cleaned = re.sub(
-        r'^(?:sure,?\s*|right,?\s*|certainly,?\s*|yes,\s*(?:absolutely,?)?\s*|definitely,?\s*|ji,?\s*(?:bilkul|zaroor)?\s*|haanji,?\s*(?:bilkul|zaroor)?\s*|haan\s*bilkul,?\s*|zaroor,?\s*|yes,?\s*|alright,?\s*)\s*[,!.-]?\s*',
+        r'^(?:(?:sure|right|certainly|of course|absolutely|definitely|okay|ok|alright|yes|understood|got it|'
+        r'i (?:completely )?understand|let me check|one moment|theek hai|samajh (?:mein )?aaya|ji(?:,?\s*(?:bilkul|zaroor))?|'
+        r'haanji(?:,?\s*(?:bilkul|zaroor))?|haan\s*bilkul|zaroor)\s*[,.!\u2014-]+\s*)+',
         '',
         reply.strip(),
         flags=re.IGNORECASE

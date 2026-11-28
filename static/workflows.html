@@ -1,0 +1,784 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workflows · QwickCall</title>
+<link rel="icon" href="/favicon.svg">
+<!-- The server inserts the dashboard's fonts + stylesheet here so this page uses the exact same design system -->
+<!--QC_DASHBOARD_HEAD-->
+<style>
+/* Only what the dashboard stylesheet doesn't have (the canvas), built from the dashboard's own tokens */
+:root{--c-trigger:var(--brown);--c-calling:var(--emerald);--c-logic:#6b6259;--c-crm:#4338ca;--c-message:var(--amber)}
+body{background:var(--bg-primary)}
+.hidden{display:none!important}
+
+/* Modals - self-contained styles so dialogs render reliably without disappearing */
+.modal-backdrop {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  background: rgba(28, 24, 21, 0.65) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
+  backdrop-filter: blur(8px) !important;
+  z-index: 99999 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 16px !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  pointer-events: auto !important;
+  animation: none !important;
+  transition: none !important;
+}
+.modal-backdrop.hidden {
+  display: none !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+.modal-card {
+  background: #ffffff !important;
+  border: 1px solid var(--border, #e5dec9) !important;
+  border-radius: 16px !important;
+  width: 100% !important;
+  max-width: 520px !important;
+  padding: 24px !important;
+  position: relative !important;
+  box-shadow: 0 20px 45px -10px rgba(35, 25, 15, 0.28), 0 0 1px 1px rgba(35, 25, 15, 0.08) !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  animation: none !important;
+  transform: none !important;
+}
+.modal-container {
+  border: 1px solid var(--border, #e5dec9) !important;
+  background: #ffffff !important;
+  border-radius: 18px !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  max-width: 860px !important;
+  max-height: 90vh !important;
+  display: flex !important;
+  overflow: hidden !important;
+  box-shadow: 0 25px 60px rgba(35, 25, 15, 0.25) !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  animation: none !important;
+  transform: none !important;
+}
+.modal-header {
+  border-bottom: 1px solid var(--border, #e5dec9) !important;
+  background: #faf8f5 !important;
+  justify-content: space-between !important;
+  align-items: center !important;
+  padding: 20px 26px !important;
+  display: flex !important;
+}
+.modal-close-btn {
+  border: 1px solid var(--border, #e5dec9) !important;
+  color: var(--text-muted, #78716c) !important;
+  cursor: pointer !important;
+  background: #efebe4 !important;
+  border-radius: 8px !important;
+  justify-content: center !important;
+  align-items: center !important;
+  width: 32px !important;
+  height: 32px !important;
+  font-size: 16px !important;
+  display: flex !important;
+}
+.modal-close-btn:hover {
+  color: var(--text-primary, #23190f) !important;
+  background: #e5dec9 !important;
+}
+.modal-body {
+  flex: 1 !important;
+  padding: 26px !important;
+  overflow-y: auto !important;
+}
+@keyframes modalContentZoom {
+  0% { opacity: 0; transform: scale(0.96) translateY(8px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+.app-sidebar a.sidebar-nav-item{text-decoration:none}
+.qc-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.qc-spacer{flex:1}
+.qc-note{font-size:.8rem;color:var(--text-muted);line-height:1.45}
+.qc-help{font-size:.74rem;color:var(--text-muted);margin-top:-2px;line-height:1.4}
+.qc-danger{color:var(--rose)!important;border-color:#9e373040!important}
+.qc-danger:hover{background:var(--rose-bg)!important}
+.btn-emerald{background:var(--emerald)!important;color:#fff!important;border:none!important;box-shadow:0 1px 4px #2a5c4033}
+.btn-emerald:hover{filter:brightness(1.08)}
+.pill{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:2px 9px;font-size:.72rem;font-weight:700;background:var(--bg-surface-subtle);color:var(--text-secondary);border:1px solid var(--border)}
+.pill.ok{background:var(--emerald-bg);color:var(--emerald);border-color:#2d5a3f40}
+.pill.warn{background:var(--amber-bg);color:var(--amber);border-color:#9a621e40}
+.pill.bad{background:var(--rose-bg);color:var(--rose);border-color:#a33a3240}
+.alert{border-radius:10px;padding:10px 13px;margin:0 0 12px;font-size:.8rem;line-height:1.5;border:1px solid}
+.alert.ok{background:var(--emerald-bg);color:var(--emerald);border-color:#2d5a3f33}
+.alert.warn{background:var(--amber-bg);color:var(--amber);border-color:#9a621e33}
+.alert.bad{background:var(--rose-bg);color:var(--rose);border-color:#a33a3233}
+.alert.muted{background:var(--bg-card);color:var(--text-muted);border-color:var(--border)}
+.qc-code{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.74rem;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:8px 10px;word-break:break-all;color:var(--text-secondary)}
+#qcToasts{position:fixed;right:22px;bottom:22px;z-index:10000;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.qc-toast{background:#fff;border:1px solid var(--border);border-left:4px solid var(--emerald);border-radius:12px;padding:12px 16px;box-shadow:var(--shadow-lg);font-size:.84rem;font-weight:600;color:var(--text-primary);max-width:min(420px,90vw)}
+.qc-toast.err{border-left-color:var(--rose)}
+.toolbar-name{max-width:560px}
+select.form-control{cursor:pointer}
+
+/* builder */
+.builder{display:grid;grid-template-columns:206px minmax(0,1fr) 310px;border:1px solid var(--border);border-radius:12px;overflow:hidden;height:calc(100vh - 300px);min-height:560px;background:#fff}
+.palette{border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0;background:var(--bg-sidebar)}
+.palette .head{padding:12px;border-bottom:1px solid var(--border)}
+.palette .list{overflow:auto;padding:4px 10px 14px;flex:1}
+.pgroup{font-size:.68rem;letter-spacing:.08em;text-transform:uppercase;color:var(--text-muted);font-weight:750;margin:14px 4px 6px}
+.pitem{display:flex;align-items:center;gap:9px;width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:#fff;color:var(--text-primary);font:inherit;font-weight:600;font-size:.8rem;margin-bottom:6px;cursor:grab;text-align:left;transition:all .15s}
+.pitem:hover{border-color:var(--border-accent);background:var(--brown-subtle);transform:translateX(2px)}
+.emo{display:inline-grid;place-items:center;font-size:15px;line-height:1;width:20px}
+.canvas{position:relative;overflow:hidden;background-color:var(--bg-primary);background-image:radial-gradient(#ddd5c8 1.2px,transparent 1.2px);background-size:18px 18px;touch-action:none;cursor:grab}
+.canvas.panning{cursor:grabbing}
+.world{position:absolute;left:0;top:0;transform-origin:0 0}
+svg.edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+svg.edges path.edge{fill:none;stroke:#b3a693;stroke-width:2;stroke-dasharray:6 5;pointer-events:stroke;cursor:pointer}
+svg.edges path.edge.sel{stroke:var(--brown);stroke-width:2.6;stroke-dasharray:none}
+svg.edges path.hit{fill:none;stroke:transparent;stroke-width:14;pointer-events:stroke;cursor:pointer}
+svg.edges path.temp{fill:none;stroke:var(--brown);stroke-width:2;stroke-dasharray:4 4}
+.elabel{position:absolute;transform:translate(-50%,-50%);font-size:.62rem;font-weight:750;letter-spacing:.05em;text-transform:uppercase;background:#fff;border:1px solid var(--border-accent);color:var(--text-muted);border-radius:6px;padding:1px 6px;pointer-events:auto;cursor:pointer;white-space:nowrap}
+.elabel.sel{border-color:var(--brown);color:var(--brown)}
+.node{position:absolute;width:236px;background:#fff;border:1px solid var(--border);border-radius:12px;box-shadow:0 1px 3px #23190f0a,0 8px 20px -12px #23190f1f;cursor:move;user-select:none}
+.node:hover{border-color:var(--border-accent)}
+.node.sel{border-color:var(--brown);box-shadow:0 0 0 3px #8c5e3c26}
+.node.problem:not(.sel){border-color:#d9b36f;background:#fffdf8}
+.node .top{display:flex;gap:10px;align-items:flex-start;padding:11px 12px 10px}
+.node .ic{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none;font-size:15px;background:color-mix(in srgb,var(--cat) 11%,#fff);border:1px solid color-mix(in srgb,var(--cat) 22%,#fff)}
+.node .t{font-weight:750;font-size:.84rem;line-height:1.25;color:var(--text-primary)}
+.node .s{font-size:.74rem;color:var(--text-muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:168px}
+.node .kind{font-size:.6rem;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--cat)}
+.node .outs{display:flex;justify-content:space-around;gap:6px;padding:0 10px 11px}
+.node .olab{font-size:.62rem;font-weight:750;letter-spacing:.05em;text-transform:uppercase;padding:2px 8px;border-radius:999px;border:1px solid var(--border);color:var(--text-muted);background:var(--bg-card)}
+.node .olab.completed,.node .olab.yes{color:var(--emerald);background:var(--emerald-bg);border-color:#2d5a3f40}
+.node .olab.not_completed,.node .olab.no{color:var(--rose);background:var(--rose-bg);border-color:#a33a3240}
+.port{position:absolute;width:14px;height:14px;border-radius:50%;background:#fff;border:2px solid #b3a693;transform:translate(-50%,-50%);cursor:crosshair;z-index:2}
+.port:hover,.port.hot{border-color:var(--brown);background:var(--brown)}
+.port.in{top:0;left:50%}
+.port.out{top:100%}
+.zoom{position:absolute;left:12px;bottom:12px;display:flex;flex-direction:column;gap:5px;z-index:5}
+.zoom .btn{width:32px;height:32px;padding:0!important;font-size:1rem!important}
+.hint{position:absolute;right:12px;bottom:12px;font-size:.74rem;color:var(--text-muted);background:#fffffff0;border:1px solid var(--border);border-radius:9px;padding:6px 10px;z-index:5;max-width:58%}
+.empty{position:absolute;inset:0;display:grid;place-items:center;padding:24px}
+.wf-panel{border-left:1px solid var(--border);overflow:auto;padding:16px 16px 30px;min-height:0;background:#fff}
+.wf-panel h3{font-size:.98rem;font-weight:750;margin:0;color:var(--text-primary)}
+.wf-panel h4{font-size:.8rem;font-weight:750;margin:16px 0 6px;color:var(--text-primary)}
+.wf-panel .form-group{margin-bottom:12px;gap:5px}
+.wf-panel .form-group label{font-size:.68rem}
+.wf-panel textarea.form-control{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.76rem!important;min-height:92px}
+.vars{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.vars button{background:var(--bg-card);color:var(--text-secondary);border:1px solid var(--border);border-radius:6px;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.66rem;padding:2px 6px;cursor:pointer}
+.vars button:hover{background:var(--brown-subtle);border-color:var(--border-accent)}
+.panel-box{border:1px solid var(--border);border-radius:12px;padding:12px;background:var(--bg-card);margin:12px 0}
+
+/* templates + runs */
+.tgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px}
+.tcard{border:1px solid var(--border);border-radius:14px;padding:18px;background:#fff;display:flex;flex-direction:column;gap:10px;position:relative;overflow:hidden;box-shadow:0 1px 3px #23190f08}
+.tcard:before{content:"";position:absolute;left:0;top:0;width:4px;height:100%;background:var(--brown)}
+.tcard h4{margin:0;font-size:.95rem;font-weight:750;color:var(--text-primary)}
+.tcard .steps{display:flex;flex-wrap:wrap;gap:5px}
+.runs{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:16px;align-items:start}
+.runs .card{margin-bottom:0!important}
+tr.click{cursor:pointer}
+.timeline{list-style:none;padding:0;margin:10px 0 0}
+.timeline li{display:grid;grid-template-columns:18px 1fr;gap:8px;padding:9px 0;border-top:1px solid var(--border-subtle);font-size:.82rem}
+.dot{width:10px;height:10px;border-radius:50%;margin-top:5px;background:var(--text-muted)}
+.dot.ok{background:var(--emerald)}.dot.error,.dot.canceled,.dot.stopped{background:var(--rose)}.dot.waiting,.dot.skipped{background:var(--amber)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+
+@media (max-width:1180px){
+  .builder{grid-template-columns:210px minmax(0,1fr);height:auto}
+  .canvas{height:62vh;min-height:420px}
+  .wf-panel{grid-column:1 / -1;border-left:0;border-top:1px solid var(--border)}
+  .runs{grid-template-columns:1fr}
+}
+@media (max-width:700px){
+  .builder{grid-template-columns:1fr}
+  .palette{border-right:0;border-bottom:1px solid var(--border);max-height:230px}
+  .toolbar-name,#wfSelect{max-width:none!important;min-width:0!important;width:100%!important;flex:1 1 100%!important}
+  .card-header>.qc-row{width:100%;flex-wrap:wrap}
+  .grid2{grid-template-columns:1fr}
+  .hint{display:none}
+}
+</style>
+</head>
+<body>
+<div class="app-layout">
+  <div class="sidebar-mobile-backdrop hidden" id="sbBackdrop"></div>
+  <aside class="app-sidebar" id="sidebar">
+    <a class="sidebar-brand" href="/" style="text-decoration:none">
+      <div class="sidebar-brand-icon">⚡</div>
+      <div class="sidebar-brand-info">
+        <div class="sidebar-brand-title">QwickCall <span>AI</span></div>
+        <div class="sidebar-brand-tagline">Autonomous Voice Platform</div>
+      </div>
+    </a>
+    <nav class="sidebar-nav" id="sideNav"></nav>
+  </aside>
+
+  <div class="app-main">
+    <header class="app-topbar">
+      <div style="max-width:1720px;width:100%;display:flex;align-items:center;justify-content:space-between;margin:0 auto;padding:0 28px;box-sizing:border-box;gap:10px">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0">
+          <button type="button" class="hamburger-toggle-btn" id="hamburger" title="Toggle Navigation Menu" aria-label="Toggle Navigation Menu">☰</button>
+          <div class="topbar-breadcrumb"><span class="crumb-root">Platform</span><span class="crumb-sep">/</span><span class="crumb-active">Workflows</span></div>
+          <div class="topbar-badge-pill" id="topPill"><span class="live-pulse-dot"></span><span>Automation</span></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px">
+          <a class="btn btn-outline btn-sm" href="/" style="text-decoration:none;height:34px">← Dashboard</a>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-viewport">
+      <div id="signin" class="card hidden">
+        <div class="empty-state-box"><div class="empty-state-icon">🔐</div><div class="empty-state-title">Please sign in</div>
+          <div class="empty-state-desc" id="signinMsg">Open the QwickCall dashboard, sign in, then come back to Workflows.</div><a class="btn btn-primary" href="/" style="text-decoration:none">Go to sign in</a></div>
+      </div>
+
+      <div id="pickTenant" class="card hidden">
+        <div class="card-header"><div><h3>🏢 Choose a client</h3><p>Workflows belong to a client workspace. Pick the client whose workflows you want to manage.</p></div></div>
+        <div class="qc-row"><select id="tenantPick" class="form-control" aria-label="Client" style="max-width:420px"></select><button class="btn btn-primary" id="tenantGo">Open workflows</button></div>
+      </div>
+
+      <div id="locked" class="card hidden">
+        <div class="empty-state-box"><div class="empty-state-icon">🔀</div><div class="empty-state-title">Workflows aren't in your plan yet</div>
+          <div class="empty-state-desc">Call every new lead automatically, push results to your CRM or Google Sheet, and notify your team. Ask the QwickCall team to switch it on.</div>
+          <button class="btn btn-primary" id="reqFeature">Request Workflows</button></div>
+      </div>
+
+      <div id="app" class="hidden">
+        <div class="card">
+          <div class="card-header" style="flex-wrap:wrap;gap:12px">
+            <div><h3>🔀 Workflows</h3><p>Decide what happens after every lead and call: your CRM, Google Sheets, your team, and the lead.</p></div>
+            <div class="qc-row">
+              <select id="wfSelect" class="form-control" aria-label="Workflow" style="min-width:230px;max-width:320px"></select>
+              <button class="btn btn-outline btn-sm" id="newBtn" style="height:34px">+ New workflow</button>
+            </div>
+          </div>
+
+          <div class="qc-row" style="margin-bottom:14px">
+            <input class="form-control toolbar-name" id="wfName" aria-label="Workflow name" placeholder="Workflow name" style="flex:1;min-width:200px;font-weight:650!important">
+            <button class="btn btn-outline btn-sm" id="enabledSw" role="switch" aria-checked="false" style="height:34px"><span id="enabledDot">⏸️</span> <span id="enabledTxt">Off</span></button>
+            <span class="pill warn hidden" id="dirty">Unsaved changes</span>
+            <span class="qc-spacer"></span>
+            <button class="btn btn-emerald btn-sm" id="testBtn" style="height:34px">▶️ Test run</button>
+            <button class="btn btn-primary btn-sm" id="saveBtn" style="height:34px">💾 Save</button>
+            <button class="btn btn-outline btn-sm qc-danger" id="delBtn" title="Delete workflow" style="height:34px">🗑️ Delete</button>
+          </div>
+
+          <div class="lead-filter-tabs tabs" role="tablist">
+            <button class="lead-filter-btn active" data-tab="builder">🧩 Builder</button>
+            <button class="lead-filter-btn" data-tab="templates">✨ Templates</button>
+            <button class="lead-filter-btn" data-tab="runs">📜 Runs</button>
+          </div>
+          <div id="problems" class="alert warn hidden"></div>
+
+          <section id="tab-builder">
+            <div class="builder">
+              <aside class="palette">
+                <div class="head"><input class="form-control" id="pSearch" placeholder="🔍 Search steps…" aria-label="Search steps"></div>
+                <div class="list" id="paletteList"></div>
+              </aside>
+              <div class="canvas" id="canvas">
+                <div class="world" id="world"><svg class="edges" id="edges" width="1" height="1"></svg></div>
+                <div class="empty hidden" id="emptyMsg"><div class="empty-state-box" style="background:#ffffffd9;margin:0"><div class="empty-state-icon">🧩</div><div class="empty-state-title">Start with a template or a trigger</div><div class="empty-state-desc">Drag “New lead (form / CRM)” from the left, or pick a ready-made flow in Templates.</div></div></div>
+                <div class="zoom">
+                  <button class="btn btn-outline" title="Zoom in" id="zIn">+</button><button class="btn btn-outline" title="Zoom out" id="zOut">−</button><button class="btn btn-outline" title="Fit to screen" id="zFit">⤢</button>
+                </div>
+                <div class="hint">Drag steps from the left · drag from a step's bottom dot to another step to connect · click a connection to remove it</div>
+              </div>
+              <aside class="wf-panel" id="panel"></aside>
+            </div>
+          </section>
+
+          <section id="tab-templates" class="hidden">
+            <p class="qc-note" style="margin:0 0 12px">Pick a starting point. It's created switched off so you can fill in your details first.</p>
+            <div class="tgrid" id="tplGrid"></div>
+          </section>
+
+          <section id="tab-runs" class="hidden">
+            <div class="runs">
+              <div class="card" style="padding:0!important;overflow:hidden">
+                <div class="qc-row" style="padding:14px 16px"><strong style="font-size:.9rem">Recent runs</strong><span class="qc-spacer"></span><button class="btn btn-outline btn-sm" id="refreshRuns">Refresh 🔄</button></div>
+                <div class="table-responsive"><table class="data-table"><thead><tr><th>Lead</th><th>Status</th><th>Call</th><th>Started</th></tr></thead><tbody id="runRows"></tbody></table></div>
+              </div>
+              <div class="card" id="runDetail"><p class="qc-note" style="margin:0">Select a run to see each step.</p></div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="testModal" role="dialog" aria-modal="true" aria-labelledby="testTitle">
+  <div class="modal-card">
+    <div class="qc-row" style="margin-bottom:12px"><div class="modal-title-group"><h3 id="testTitle">▶️ Test run</h3><p>Runs every step once with this lead.</p></div><span class="qc-spacer"></span><button class="modal-close-btn" id="testX" aria-label="Close">✕</button></div>
+    <div class="alert warn">Every step really runs: the AI will call this number, emails and WhatsApp messages are sent, and your CRM / Sheet is updated. Use your own details.</div>
+    <div class="grid2">
+      <div class="form-group"><label for="tName">Name</label><input class="form-control" id="tName" value="Test Lead"></div>
+      <div class="form-group"><label for="tPhone">Phone</label><input class="form-control" id="tPhone" placeholder="+91…"></div>
+      <div class="form-group"><label for="tEmail">Email</label><input class="form-control" id="tEmail" type="email"></div>
+      <div class="form-group"><label for="tInterest">Interested in</label><input class="form-control" id="tInterest" value="Our programs"></div>
+    </div>
+    <div class="qc-row"><span class="qc-spacer"></span><button class="btn btn-outline" id="testCancel">Cancel</button><button class="btn btn-emerald" id="testGo">Save &amp; run test</button></div>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="newModal" role="dialog" aria-modal="true" aria-labelledby="newTitle">
+  <div class="modal-container" style="transform:none;max-width:900px">
+    <div class="modal-header"><div class="modal-title-group"><h3 id="newTitle">✨ New workflow</h3><p>Start from a ready-made template, or from scratch.</p></div><button class="modal-close-btn" id="newClose" aria-label="Close">✕</button></div>
+    <div class="modal-body"><div class="tgrid" id="newGrid"></div></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ------------------------------------------------------------------ auth + api */
+const KEYS=["qwickcall_token","qwickcall_admin_token","qwickcall_reseller_token"];
+function token(){for(const k of KEYS){try{const v=sessionStorage.getItem(k)||localStorage.getItem(k);if(v)return v}catch(e){}}return null}
+function claims(t){try{return JSON.parse(atob(t.split(".")[1].replace(/-/g,"+").replace(/_/g,"/")))}catch(e){return{}}}
+const T=token(),C=T?claims(T):{};
+const TENANT=new URLSearchParams(location.search).get("tenant_id")||C.tenant_id||"";
+const $=id=>document.getElementById(id);
+let modalOpenTime=0;
+function openModal(id){const el=$(id);if(!el)return;modalOpenTime=Date.now();el.classList.remove("hidden");el.classList.add("active")}
+function closeModal(id){const el=$(id);if(!el)return;el.classList.add("hidden");el.classList.remove("active")}
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function toast(m,err){let box=$("qcToasts");if(!box){box=document.createElement("div");box.id="qcToasts";box.setAttribute("aria-live","polite");document.body.appendChild(box)}
+  const d=document.createElement("div");d.className="qc-toast"+(err?" err":"");d.textContent=m;box.appendChild(d);while(box.children.length>3)box.firstChild.remove();setTimeout(()=>d.remove(),3400)}
+async function api(path,opt={}){
+  const sep=path.includes("?")?"&":"?";const q=TENANT&&C.role!=="tenant"?`${sep}tenant_id=${encodeURIComponent(TENANT)}`:"";
+  const r=await fetch(path+q,{...opt,headers:{"Content-Type":"application/json",Authorization:`Bearer ${T}`,...(opt.headers||{})}});
+  let body=null;try{body=await r.json()}catch(e){}
+  if(!r.ok){const d=body&&(body.detail||body.message);const err=new Error(typeof d==="string"?d:`Request failed (${r.status})`);err.status=r.status;throw err}
+  return body}
+function fmtTime(s){if(!s)return"";const d=new Date(s);return isNaN(d)?s:d.toLocaleString(undefined,{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}
+
+/* ------------------------------------------------------------------ sidebar (same items and look as the dashboard) */
+function renderSidebar(){
+  const item=(icon,text,href,active)=>`<a class="sidebar-nav-item${active?" active":""}" href="${href}"><span class="nav-item-icon">${icon}</span><span class="nav-item-text">${esc(text)}</span>${active?'<span class="nav-item-badge">Active</span>':""}</a>`;
+  let html;
+  if(C.role==="tenant"){
+    html=`<div class="sidebar-nav-heading">WORKSPACE SECTIONS</div>`+
+      item("📊","All-In-One Overview","/")+item("🤖","AI Agents & DIDs","/")+item("📈","Telemetry & KPIs","/")+item("🎯","Leads CRM Pipeline","/")+
+      item("🔀","Workflows","/portal/workflows",true)+item("📞","Calls & Transcripts","/")+item("📚","Knowledge Base & RAG","/")+
+      `<div class="sidebar-nav-heading">SETTINGS</div>`+item("🧩","Integrations & Plan","/portal/integrations");
+  }else{
+    const q=TENANT?`?tenant_id=${encodeURIComponent(TENANT)}`:"";
+    html=`<div class="sidebar-nav-heading">${C.role==="reseller"?"AGENCY BUSINESS":"PLATFORM OVERSIGHT"}</div>`+
+      item("📊",C.role==="reseller"?"Agency Dashboard":"Platform Overview","/")+
+      item("🔀","Workflows","/portal/workflows"+q,true)+
+      (TENANT?`<div class="sidebar-nav-heading">CLIENT</div><div class="qc-note" style="padding:2px 12px 8px">Managing <b>${esc(TENANT)}</b> · <a href="/portal/workflows">change</a></div>`:"");
+  }
+  $("sideNav").innerHTML=html;
+}
+function toggleSidebar(open){$("sidebar").classList.toggle("open",open);$("sbBackdrop").classList.toggle("hidden",!open)}
+$("hamburger").onclick=()=>toggleSidebar(!$("sidebar").classList.contains("open"));
+$("sbBackdrop").onclick=()=>toggleSidebar(false);
+
+/* ------------------------------------------------------------------ icons: emoji, like the rest of QwickCall */
+const EMOJI={bolt:"📝","phone-in":"📲",phone:"📞",clock:"⏱️",branch:"🔀",webhook:"🔗",hubspot:"🟠",crm:"📇",sheet:"📊",mail:"✉️",whatsapp:"💬",slack:"💼"};
+function icon(name){return `<span class="emo" aria-hidden="true">${EMOJI[name]||"⚡"}</span>`}
+const CAT_LABEL={trigger:"Trigger",calling:"AI calling",logic:"Logic",crm:"CRM & data",message:"Message"};
+
+/* ------------------------------------------------------------------ state */
+let CAT=null,LIST=[],WF=null,G={nodes:[],edges:[]},sel=null,dirty=false,view={x:40,y:20,z:1},pollTimer=null;
+function setDirty(v){dirty=v;$("dirty").classList.toggle("hidden",!v)}
+window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=""}});
+function spec(t){return CAT.node_types[t]}
+function nodeById(id){return G.nodes.find(n=>n.id===id)}
+function newId(){let i=G.nodes.length+1;while(nodeById("n"+i))i++;return "n"+i}
+function outputLabel(type,h){const s=spec(type);return (s.output_labels&&s.output_labels[h])||h}
+
+/* ------------------------------------------------------------------ boot */
+(async function boot(){
+  renderSidebar();
+  if(!T){$("signin").classList.remove("hidden");return}
+  if(C.role!=="tenant"&&!TENANT){await pickTenant();return}
+  try{CAT=await api("/api/v1/workflows/catalog")}catch(e){$("signin").classList.remove("hidden");$("signinMsg").textContent=e.message;return}
+  if(!CAT.feature_enabled){$("locked").classList.remove("hidden");return}
+  $("app").classList.remove("hidden");
+  renderPalette();renderTemplates();
+  await loadList();
+  if(LIST.length)await openWorkflow(new URLSearchParams(location.search).get("workflow")||LIST[0].workflow_id);
+  else{renderAll();openNew()}
+})();
+
+async function pickTenant(){
+  let list=[];try{list=(await api("/api/sim/tenants")).tenants||[]}catch(e){toast(e.message,true)}
+  $("pickTenant").classList.remove("hidden");
+  $("tenantPick").innerHTML=list.length?list.map(t=>`<option value="${esc(t.tenant_id)}">${esc(t.business_name||t.tenant_id)} (${esc(t.tenant_id)})</option>`).join(""):'<option value="">No clients found</option>';
+  $("tenantGo").onclick=()=>{const v=$("tenantPick").value;if(v)location.search="?tenant_id="+encodeURIComponent(v)};
+}
+$("reqFeature").onclick=async()=>{try{await api("/api/v1/tenant/feature-requests",{method:"POST",body:JSON.stringify({feature:"workflows",note:"Requested from the Workflows page"})});toast("Request sent to the QwickCall team")}catch(e){toast(e.message,true)}};
+
+async function loadList(){
+  LIST=(await api("/api/v1/workflows")).workflows;
+  $("wfSelect").innerHTML=LIST.length?LIST.map(w=>`<option value="${esc(w.workflow_id)}">${w.enabled?"🟢":"⚪"} ${esc(w.name)}</option>`).join(""):'<option value="">No workflows yet</option>';
+  if(WF)$("wfSelect").value=WF.workflow_id;
+}
+$("wfSelect").onchange=async e=>{if(dirty&&!confirm("Discard unsaved changes?")){e.target.value=WF.workflow_id;return}await openWorkflow(e.target.value)};
+
+async function openWorkflow(id){
+  if(!id)return;
+  WF=await api(`/api/v1/workflows/${encodeURIComponent(id)}`);
+  G=JSON.parse(JSON.stringify(WF.graph||{nodes:[],edges:[]}));
+  sel=null;setDirty(false);
+  $("wfSelect").value=WF.workflow_id;$("wfName").value=WF.name;setEnabledUI(WF.enabled);
+  history.replaceState(null,"",location.pathname+"?"+new URLSearchParams({...(TENANT&&C.role!=="tenant"?{tenant_id:TENANT}:{}),workflow:WF.workflow_id}));
+  renderAll();fitView();showProblems(WF.problems);
+  if(!$("tab-runs").classList.contains("hidden"))loadRuns();
+}
+function setEnabledUI(on){const b=$("enabledSw");b.setAttribute("aria-checked",on?"true":"false");$("enabledTxt").textContent=on?"On (Active)":"Off (Paused)";$("enabledDot").textContent=on?"🟢":"⏸️";
+  b.classList.toggle("btn-outline",!on);b.classList.toggle("btn-emerald",!!on);b.title=on?"Workflow is running. Click to Stop / Pause it.":"Workflow is paused. Click to Activate / Start it."}
+function showProblems(p){const el=$("problems");if(p&&p.length){el.innerHTML="⚠️ <strong>Before switching on:</strong> "+p.slice(0,6).map(esc).join(" · ");el.classList.remove("hidden")}else el.classList.add("hidden")}
+
+/* ------------------------------------------------------------------ toolbar */
+$("wfName").oninput=()=>setDirty(true);
+async function save(extra={}){
+  if(!WF)return null;
+  const body={name:$("wfName").value.trim()||"Untitled workflow",graph:G,...extra};
+  try{
+    WF=await api(`/api/v1/workflows/${encodeURIComponent(WF.workflow_id)}`,{method:"PUT",body:JSON.stringify(body)});
+    G=JSON.parse(JSON.stringify(WF.graph));setDirty(false);setEnabledUI(WF.enabled);showProblems(WF.problems);
+    await loadList();renderAll();return WF;
+  }catch(e){toast(e.message,true);return null}
+}
+$("saveBtn").onclick=async()=>{if(await save())toast("✅ Saved")};
+$("enabledSw").onclick=async()=>{const want=!WF.enabled;const r=await save({enabled:want});if(r)toast(want?"🟢 Workflow activated & running":"⏸️ Workflow paused & stopped")};
+$("delBtn").onclick=async()=>{
+  if(!WF||!confirm(`Delete “${WF.name}”? Runs in progress stop picking up new steps.`))return;
+  try{await api(`/api/v1/workflows/${encodeURIComponent(WF.workflow_id)}`,{method:"DELETE"});WF=null;setDirty(false);await loadList();
+    if(LIST.length)await openWorkflow(LIST[0].workflow_id);else{G={nodes:[],edges:[]};renderAll();openNew()}toast("Deleted")}catch(e){toast(e.message,true)}
+};
+$("newBtn").onclick=openNew;
+function openNew(){openModal("newModal")}
+$("newClose").onclick=()=>closeModal("newModal");
+async function createFrom(templateKey){
+  if(dirty&&!confirm("Discard unsaved changes?"))return;
+  try{const wf=await api("/api/v1/workflows",{method:"POST",body:JSON.stringify(templateKey?{template:templateKey}:{name:"New workflow"})});
+    closeModal("newModal");await loadList();await openWorkflow(wf.workflow_id);switchTab("builder");toast("Created. Fill in the highlighted steps, then switch it on.")}catch(e){toast(e.message,true)}
+}
+
+/* tabs */
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+function switchTab(t){document.querySelectorAll(".tabs button").forEach(b=>b.classList.toggle("active",b.dataset.tab===t));
+  ["builder","templates","runs"].forEach(x=>$("tab-"+x).classList.toggle("hidden",x!==t));
+  if(t==="runs")loadRuns();else clearInterval(pollTimer);if(t==="builder")requestAnimationFrame(drawEdges)}
+
+/* ------------------------------------------------------------------ palette */
+function renderPalette(){
+  const q=$("pSearch").value.trim().toLowerCase();let html="",group="";
+  CAT.palette.forEach((p,i)=>{const s=spec(p.type);if(q&&!(p.label+" "+s.label+" "+s.desc).toLowerCase().includes(q))return;
+    if(p.group!==group){group=p.group;html+=`<div class="pgroup">${esc(group)}</div>`}
+    html+=`<button class="pitem" draggable="true" data-i="${i}" title="${esc(s.desc)}">${icon(s.icon)}${esc(p.label)}</button>`});
+  $("paletteList").innerHTML=html||'<p class="qc-note">No steps match.</p>';
+  $("paletteList").querySelectorAll(".pitem").forEach(el=>{
+    el.ondragstart=e=>{e.dataTransfer.setData("text/plain",el.dataset.i);e.dataTransfer.effectAllowed="copy"};
+    el.onclick=()=>{const r=$("canvas").getBoundingClientRect();addFromPalette(+el.dataset.i,toWorld(r.left+r.width/2,r.top+r.height/3))};
+  });
+}
+$("pSearch").oninput=renderPalette;
+function addFromPalette(i,pt){
+  if(!WF){toast("Create a workflow first");openNew();return}
+  const p=CAT.palette[i],s=spec(p.type);
+  if(s.category==="trigger"&&G.nodes.some(n=>spec(n.type).category==="trigger")){toast("A workflow has one trigger. Delete the current one first.",true);return}
+  const cfg={};s.fields.forEach(f=>cfg[f.key]=f.default??"");Object.assign(cfg,p.config||{});
+  const n={id:newId(),type:p.type,label:p.label===s.label?"":p.label,config:cfg,position:{x:Math.round(pt.x-118),y:Math.round(pt.y-30)}};
+  G.nodes.push(n);sel={kind:"node",id:n.id};setDirty(true);renderAll();
+}
+
+/* ------------------------------------------------------------------ canvas: view transform */
+const canvas=$("canvas"),world=$("world"),edgesSvg=$("edges");
+function applyView(){world.style.transform=`translate(${view.x}px,${view.y}px) scale(${view.z})`;
+  canvas.style.backgroundPosition=`${view.x}px ${view.y}px`;canvas.style.backgroundSize=`${18*view.z}px ${18*view.z}px`}
+function toWorld(cx,cy){const r=canvas.getBoundingClientRect();return{x:(cx-r.left-view.x)/view.z,y:(cy-r.top-view.y)/view.z}}
+function zoomAt(f,cx,cy){const r=canvas.getBoundingClientRect();cx=cx??r.left+r.width/2;cy=cy??r.top+r.height/2;
+  const nz=Math.min(1.8,Math.max(.35,view.z*f));const wx=(cx-r.left-view.x)/view.z,wy=(cy-r.top-view.y)/view.z;
+  view.x=cx-r.left-wx*nz;view.y=cy-r.top-wy*nz;view.z=nz;applyView()}
+$("zIn").onclick=()=>zoomAt(1.2);$("zOut").onclick=()=>zoomAt(1/1.2);$("zFit").onclick=fitView;
+canvas.addEventListener("wheel",e=>{e.preventDefault();if(e.ctrlKey||e.metaKey)zoomAt(e.deltaY<0?1.1:1/1.1,e.clientX,e.clientY);else{view.x-=e.deltaX;view.y-=e.deltaY;applyView()}},{passive:false});
+function fitView(){
+  const r=canvas.getBoundingClientRect();if(!G.nodes.length||!r.width){view={x:40,y:20,z:1};applyView();return}
+  const xs=G.nodes.map(n=>n.position.x),ys=G.nodes.map(n=>n.position.y);
+  const minX=Math.min(...xs),maxX=Math.max(...xs)+236,minY=Math.min(...ys),maxY=Math.max(...ys)+110;
+  // Keep steps readable: never shrink below 72%; wide flows stay centred and the edges are a drag away
+  const z=Math.min(1.05,Math.max(.72,Math.min((r.width-60)/(maxX-minX),(r.height-60)/(maxY-minY))));
+  view={z,x:(r.width-(maxX-minX)*z)/2-minX*z,y:Math.max(20,Math.min(40,(r.height-(maxY-minY)*z)/2)-minY*z)};applyView();
+}
+canvas.addEventListener("dragover",e=>{e.preventDefault();e.dataTransfer.dropEffect="copy"});
+canvas.addEventListener("drop",e=>{e.preventDefault();const i=e.dataTransfer.getData("text/plain");if(i!=="")addFromPalette(+i,toWorld(e.clientX,e.clientY))});
+
+/* ------------------------------------------------------------------ canvas: render */
+function summary(n){
+  const c=n.config||{};
+  switch(n.type){
+    case "trigger.lead_webhook":return "Webhook "+(WF&&WF.enabled?"enabled":"(workflow off)");
+    case "trigger.call_ended":return c.min_duration_seconds?`Calls over ${c.min_duration_seconds}s`:"Every inbound call";
+    case "call.ai_call":{const a=(CAT.agents||[]).find(a=>a.agent_id===c.agent_id);return "Bot: "+(a?a.name:"default agent")+(+c.delay_minutes?` · after ${c.delay_minutes} min`:"")}
+    case "logic.wait":return `${c.minutes||0} minutes`;
+    case "logic.condition":return `${c.field||"?"} ${String(c.operator||"").replace(/_/g," ")} ${["is_empty","is_not_empty"].includes(c.operator)?"":c.value||""}`;
+    case "crm.webhook":return c.url?c.url.replace(/^https?:\/\//,""):"Set webhook URL";
+    case "crm.hubspot":return c.token?"Connected":"Add private app token";
+    case "crm.leadsquared":return c.access_key?c.host:"Add API keys";
+    case "sheets.append":return c.sheet_url?(c.tab||"Sheet1"):"Set sheet URL";
+    case "send.email":return c.to?"To "+c.to:"Set recipient";
+    case "send.whatsapp":return (c.to?"To "+c.to:"Set recipient")+(c.template_name?` · ${c.template_name}`:"");
+    case "notify.slack":return c.webhook_url?"Channel connected":"Add Slack webhook";
+  }return ""}
+function nodeProblem(n){const s=spec(n.type);return s.fields.some(f=>f.required&&!String(n.config[f.key]??"").trim())||(n.type==="send.whatsapp"&&!n.config.template_name&&!n.config.text)}
+function renderNodes(){
+  world.querySelectorAll(".node,.elabel").forEach(el=>el.remove());
+  $("emptyMsg").classList.toggle("hidden",G.nodes.length>0);
+  for(const n of G.nodes){
+    const s=spec(n.type),outs=s.outputs,el=document.createElement("div");
+    el.className="node"+(sel&&sel.kind==="node"&&sel.id===n.id?" sel":"")+(nodeProblem(n)?" problem":"");
+    el.style.left=n.position.x+"px";el.style.top=n.position.y+"px";el.style.setProperty("--cat",`var(--c-${s.category})`);el.dataset.id=n.id;
+    el.innerHTML=`<div class="top"><div class="ic">${EMOJI[s.icon]||"⚡"}</div><div style="min-width:0"><div class="kind">${esc(CAT_LABEL[s.category])}</div><div class="t">${esc(n.label||s.label)}</div><div class="s">${esc(summary(n))}</div></div></div>`+
+      (outs.length>1?`<div class="outs">${outs.map(h=>`<span class="olab ${h}">${esc(outputLabel(n.type,h))}</span>`).join("")}</div>`:"")+
+      (s.category!=="trigger"?'<span class="port in" title="Input"></span>':"")+
+      outs.map((h,i)=>`<span class="port out" data-h="${h}" title="${esc(outputLabel(n.type,h))}" style="left:${(i+1)*100/(outs.length+1)}%"></span>`).join("");
+    world.appendChild(el);bindNode(el,n);
+  }
+  drawEdges();
+}
+function portPos(n,h){const el=world.querySelector(`.node[data-id="${CSS.escape(n.id)}"]`);const s=spec(n.type);
+  const w=236,hgt=el?el.offsetHeight:70;
+  if(h==="in")return{x:n.position.x+w/2,y:n.position.y};
+  const i=s.outputs.indexOf(h);return{x:n.position.x+w*(i+1)/(s.outputs.length+1),y:n.position.y+hgt}}
+function curve(a,b){const dy=Math.max(40,Math.abs(b.y-a.y)/2);return `M${a.x},${a.y} C${a.x},${a.y+dy} ${b.x},${b.y-dy} ${b.x},${b.y}`}
+let drag=null,tempLine=null;
+function drawEdges(){
+  world.querySelectorAll(".elabel").forEach(el=>el.remove());
+  let html="";
+  G.edges.forEach((e,i)=>{const a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    const p1=portPos(a,e.handle),p2=portPos(b,"in"),d=curve(p1,p2),isSel=sel&&sel.kind==="edge"&&sel.index===i;
+    html+=`<path class="hit" data-i="${i}" d="${d}"/><path class="edge${isSel?" sel":""}" data-i="${i}" d="${d}"/>`;
+    if(spec(a.type).outputs.length>1||isSel){const lab=document.createElement("div");lab.className="elabel"+(isSel?" sel":"");
+      // Just above the step it leads into: midpoints of fanned-out edges landed on top of other steps
+      lab.style.left=p2.x+"px";lab.style.top=(p2.y-20)+"px";
+      lab.textContent=isSel?"✕ Remove":outputLabel(a.type,e.handle);lab.title=isSel?"Remove this connection":"Click to select";
+      lab.onclick=ev=>{ev.stopPropagation();if(isSel)removeEdge(i);else selectEdge(i)};world.appendChild(lab)}
+  });
+  if(tempLine)html+=`<path class="temp" d="${tempLine}"/>`;
+  edgesSvg.innerHTML=html;
+  edgesSvg.querySelectorAll("path.hit,path.edge").forEach(p=>p.addEventListener("pointerdown",ev=>{ev.stopPropagation();selectEdge(+p.dataset.i)}));
+}
+function selectEdge(i){sel={kind:"edge",index:i};renderNodes();renderPanel()}
+function removeEdge(i){G.edges.splice(i,1);sel=null;setDirty(true);renderAll()}
+function renderAll(){renderNodes();renderPanel();applyView()}
+
+/* ------------------------------------------------------------------ canvas: interaction */
+function bindNode(el,n){
+  el.addEventListener("pointerdown",ev=>{
+    if(ev.button!==0)return;ev.stopPropagation();
+    const port=ev.target.closest(".port.out");
+    if(port){startConnect(ev,n,port.dataset.h);return}
+    if(ev.target.closest(".port.in"))return;
+    sel={kind:"node",id:n.id};world.querySelectorAll(".node.sel").forEach(x=>x.classList.remove("sel"));el.classList.add("sel");renderPanel();
+    const start=toWorld(ev.clientX,ev.clientY);drag={type:"node",n,el,dx:start.x-n.position.x,dy:start.y-n.position.y,moved:false};
+    el.setPointerCapture(ev.pointerId);
+  });
+}
+function startConnect(ev,n,h){drag={type:"connect",n,h};canvas.setPointerCapture(ev.pointerId);moveConnect(ev)}
+function moveConnect(ev){const p=toWorld(ev.clientX,ev.clientY);tempLine=curve(portPos(drag.n,drag.h),p);
+  world.querySelectorAll(".port.in.hot").forEach(x=>x.classList.remove("hot"));const target=nodeAt(ev);if(target){const pi=world.querySelector(`.node[data-id="${CSS.escape(target.id)}"] .port.in`);pi&&pi.classList.add("hot")}
+  drawEdges()}
+function nodeAt(ev){const el=document.elementsFromPoint(ev.clientX,ev.clientY).find(x=>x.classList&&x.classList.contains("node"));return el?nodeById(el.dataset.id):null}
+function reaches(from,to){const seen=new Set([from]),st=[from];while(st.length){const c=st.pop();if(c===to)return true;G.edges.filter(e=>e.from===c).forEach(e=>{if(!seen.has(e.to)){seen.add(e.to);st.push(e.to)}})}return false}
+function finishConnect(ev){
+  const target=nodeAt(ev);tempLine=null;world.querySelectorAll(".port.hot").forEach(x=>x.classList.remove("hot"));
+  if(target&&target.id!==drag.n.id){
+    if(spec(target.type).category==="trigger")toast("Nothing can connect into the trigger",true);
+    else if(reaches(target.id,drag.n.id))toast("That would loop back to an earlier step",true);
+    else if(G.edges.some(e=>e.from===drag.n.id&&e.to===target.id&&e.handle===drag.h))toast("Already connected");
+    else{G.edges.push({from:drag.n.id,to:target.id,handle:drag.h});setDirty(true)}
+  }
+  drag=null;renderNodes();
+}
+canvas.addEventListener("pointerdown",ev=>{
+  if(ev.button!==0||ev.target.closest(".node,.zoom,.elabel"))return;
+  if(sel){sel=null;renderNodes();renderPanel()}
+  drag={type:"pan",sx:ev.clientX,sy:ev.clientY,vx:view.x,vy:view.y};canvas.classList.add("panning");canvas.setPointerCapture(ev.pointerId);
+});
+window.addEventListener("pointermove",ev=>{
+  if(!drag)return;
+  if(drag.type==="pan"){view.x=drag.vx+ev.clientX-drag.sx;view.y=drag.vy+ev.clientY-drag.sy;applyView()}
+  else if(drag.type==="node"){const p=toWorld(ev.clientX,ev.clientY);const x=Math.round((p.x-drag.dx)/6)*6,y=Math.round((p.y-drag.dy)/6)*6;
+    if(x!==drag.n.position.x||y!==drag.n.position.y){drag.n.position={x,y};drag.el.style.left=x+"px";drag.el.style.top=y+"px";drag.moved=true;drawEdges()}}
+  else if(drag.type==="connect")moveConnect(ev);
+});
+window.addEventListener("pointerup",ev=>{
+  if(!drag)return;
+  if(drag.type==="connect"){finishConnect(ev);return}
+  if(drag.type==="node"&&drag.moved)setDirty(true);
+  canvas.classList.remove("panning");drag=null;
+});
+document.addEventListener("keydown",ev=>{
+  if(ev.key==="Escape"){closeModal("testModal");closeModal("newModal");toggleSidebar(false)}
+  if(["INPUT","TEXTAREA","SELECT"].includes(document.activeElement.tagName))return;
+  if((ev.key==="Delete"||ev.key==="Backspace")&&sel){ev.preventDefault();if(sel.kind==="edge")removeEdge(sel.index);else deleteNode(sel.id)}
+  if((ev.metaKey||ev.ctrlKey)&&ev.key==="s"){ev.preventDefault();$("saveBtn").click()}
+});
+function deleteNode(id){const n=nodeById(id);if(!n)return;
+  if(spec(n.type).category==="trigger"&&!confirm("Delete the trigger? The workflow won't start until you add one."))return;
+  G.nodes=G.nodes.filter(x=>x.id!==id);G.edges=G.edges.filter(e=>e.from!==id&&e.to!==id);sel=null;setDirty(true);renderAll()}
+
+/* ------------------------------------------------------------------ settings panel */
+let lastField=null;
+function renderPanel(){
+  const p=$("panel");
+  if(!WF){p.innerHTML='<p class="qc-note">Create or pick a workflow.</p>';return}
+  if(!sel||sel.kind!=="node"){
+    const trig=G.nodes.find(n=>spec(n.type).category==="trigger");
+    p.innerHTML=`<h3>${esc(WF.name)}</h3><div class="qc-row" style="margin:6px 0 10px"><span class="pill">${G.nodes.length} steps</span>${WF.enabled?'<span class="pill ok">🟢 On</span>':'<span class="pill">⏸️ Off</span>'}</div>
+      <p class="qc-note">Click a step on the canvas to edit it. ${trig?"":"Add a trigger from the left to start."}</p>
+      ${trig&&trig.type==="trigger.lead_webhook"?webhookBox():""}
+      <h4>How it works</h4>
+      <p class="qc-note">Each lead runs through the steps from the trigger down. <b>Call the lead</b> waits for the call to finish, then continues on <b>Completed</b> or <b>Not completed</b>, with the call summary available to later steps.</p>`;
+    bindWebhookBox();return}
+  const n=nodeById(sel.id);if(!n){p.innerHTML="";return}
+  const s=spec(n.type);
+  let html=`<div class="qc-row" style="align-items:flex-start;flex-wrap:nowrap;margin-bottom:12px"><div style="font-size:22px;line-height:1">${EMOJI[s.icon]||"⚡"}</div><div><h3>${esc(s.label)}</h3><p class="qc-note" style="margin:3px 0 0">${esc(s.desc)}</p></div></div>
+    <div class="form-group"><label for="f_label">Step name</label><input class="form-control" id="f_label" value="${esc(n.label)}" placeholder="${esc(s.label)}"></div>`;
+  html+=providerNotes(n);
+  for(const f of s.fields)html+=fieldHtml(n,f);
+  if(s.category!=="trigger"&&s.category!=="logic"&&n.type!=="call.ai_call")html+=`<details style="margin:4px 0 14px"><summary class="qc-note" style="cursor:pointer;font-weight:650">➕ Insert a value (adds to the last field you clicked)</summary><div class="vars">${CAT.variables.map(v=>`<button type="button" data-v="${esc(v.key)}" title="${esc(v.label)}">{{${esc(v.key)}}}</button>`).join("")}</div></details>`;
+  if(n.type==="trigger.lead_webhook")html+=webhookBox();
+  html+=`<button class="btn btn-outline btn-sm qc-danger" id="delNode">🗑️ Delete step</button>`;
+  p.innerHTML=html;
+  $("f_label").oninput=e=>{n.label=e.target.value.slice(0,80);setDirty(true);refreshNode(n)};
+  for(const f of s.fields){const el=$("f_"+f.key);if(!el)continue;
+    el.addEventListener("focus",()=>lastField={el,n,f});
+    el.addEventListener("input",()=>{let v=el.value;if(f.type==="number")v=v===""?"":Math.max(0,parseInt(v,10)||0);n.config[f.key]=v;setDirty(true);refreshNode(n)})}
+  p.querySelectorAll(".vars button").forEach(b=>b.onclick=()=>insertVar(b.dataset.v));
+  $("delNode").onclick=()=>deleteNode(n.id);
+  bindWebhookBox();
+}
+function refreshNode(n){const el=world.querySelector(`.node[data-id="${CSS.escape(n.id)}"]`);if(!el)return;const s=spec(n.type);
+  el.querySelector(".t").textContent=n.label||s.label;el.querySelector(".s").textContent=summary(n);el.classList.toggle("problem",nodeProblem(n))}
+function fieldHtml(n,f){
+  const v=n.config[f.key]??"",req=f.required?' <span style="color:var(--rose)">*</span>':"",help=f.help?`<div class="qc-help">${esc(f.help)}</div>`:"";
+  const id="f_"+f.key;let input;
+  if(f.type==="textarea")input=`<textarea class="form-control" id="${id}">${esc(v)}</textarea>`;
+  else if(f.type==="number")input=`<input class="form-control" id="${id}" type="number" min="0" value="${esc(v)}">`;
+  else if(f.type==="select")input=`<select class="form-control" id="${id}">${f.options.map(o=>`<option ${o===v?"selected":""} value="${esc(o)}">${esc(selectLabel(f.key,o))}</option>`).join("")}</select>`;
+  else if(f.type==="agent")input=`<select class="form-control" id="${id}"><option value="">Default agent</option>${(CAT.agents||[]).map(a=>`<option ${a.agent_id===v?"selected":""} value="${esc(a.agent_id)}">${esc(a.name)}${a.role?" · "+esc(a.role):""}</option>`).join("")}</select>`;
+  else if(f.type==="secret")input=`<input class="form-control" id="${id}" type="password" autocomplete="off" value="${esc(v)}">${v===CAT.secret_mask?'<div class="qc-help">🔒 Saved securely. Type a new value to replace it.</div>':""}`;
+  else input=`<input class="form-control" id="${id}" value="${esc(v)}">`;
+  return `<div class="form-group"><label for="${id}">${esc(f.label)}${req}</label>${input}${help}</div>`}
+function selectLabel(key,o){if(key==="field"){const v=CAT.variables.find(x=>x.key===o);return v?v.label:o}return String(o).replace(/_/g," ")}
+function insertVar(key){const t=`{{${key}}}`;if(!lastField||!document.body.contains(lastField.el)){navigator.clipboard&&navigator.clipboard.writeText(t);toast(`Copied ${t}`);return}
+  const el=lastField.el;if(el.tagName==="SELECT")return;const s=el.selectionStart??el.value.length,e=el.selectionEnd??el.value.length;
+  el.value=el.value.slice(0,s)+t+el.value.slice(e);el.focus();el.selectionStart=el.selectionEnd=s+t.length;el.dispatchEvent(new Event("input"))}
+function providerNotes(n){
+  if(n.type==="sheets.append")return CAT.google_service_account?`<div class="alert ok">📤 Share your sheet (Editor) with:<div class="qc-code" style="margin-top:6px">${esc(CAT.google_service_account)}</div></div>`:'<div class="alert warn">⚠️ Google Sheets isn\'t set up on this QwickCall server yet. Ask the QwickCall team.</div>';
+  if(n.type==="send.email"&&CAT.email_provider==="mock")return '<div class="alert warn">⚠️ Email sending is in test mode on this server: messages are logged, not delivered.</div>';
+  if(n.type==="send.whatsapp"){if(CAT.whatsapp_provider==="mock")return '<div class="alert warn">⚠️ WhatsApp is in test mode on this server: messages are logged, not delivered.</div>';
+    if(CAT.whatsapp_provider!=="meta")return '<div class="alert warn">⚠️ Templates need the Meta WhatsApp provider; this server can only send plain messages.</div>'}
+  if(n.type==="call.ai_call")return '<div class="alert muted">📞 Calls follow your calling hours, retries and wallet balance from <a href="/portal/integrations">Integrations</a>.</div>';
+  return ""}
+
+/* lead webhook box */
+function webhookBox(){
+  if(!WF)return"";
+  return `<div class="panel-box"><h4 style="margin-top:0">🔗 Your lead webhook</h4>
+    <p class="qc-note" style="margin:0 0 8px">Point your website form, landing page or CRM here. Send JSON or form fields with the lead's <b>phone</b>, <b>name</b>, <b>email</b> and what they're interested in.</p>
+    <div class="qc-code" id="hookUrl">${esc(WF.webhook_url||"Save the workflow first")}</div>
+    <div class="qc-row" style="margin-top:8px;gap:6px"><button class="btn btn-outline btn-sm" id="hookShow">👁️ Show full URL</button><button class="btn btn-outline btn-sm" id="hookCopy">📋 Copy</button><button class="btn btn-outline btn-sm" id="hookRotate">🔄 New secret</button></div>
+    ${WF.enabled?"":'<p class="qc-help" style="margin-top:8px">The webhook only accepts leads while the workflow is On.</p>'}</div>`}
+let hookFull=null;
+function bindWebhookBox(){
+  const show=$("hookShow");if(!show)return;
+  const get=async rotate=>{const r=await api(`/api/v1/workflows/${encodeURIComponent(WF.workflow_id)}/webhook-secret${rotate?"?rotate=true":""}`,{method:"POST"});hookFull=r.webhook_url;$("hookUrl").textContent=hookFull;return hookFull};
+  show.onclick=()=>get(false).catch(e=>toast(e.message,true));
+  $("hookCopy").onclick=async()=>{try{const u=hookFull||await get(false);await navigator.clipboard.writeText(u);toast("📋 Webhook URL copied")}catch(e){toast(e.message,true)}};
+  $("hookRotate").onclick=async()=>{if(!confirm("Create a new secret? The old URL stops working immediately."))return;try{await get(true);toast("New URL created. Update your form/CRM.")}catch(e){toast(e.message,true)}};
+}
+
+/* ------------------------------------------------------------------ templates */
+function stepsChips(graph){return graph.nodes.map(n=>{const s=spec(n.type);return `<span class="pill">${EMOJI[s.icon]||"⚡"} ${esc(n.label||s.label)}</span>`}).join("")}
+function renderTemplates(){
+  const cards=CAT.templates.map(t=>`<div class="tcard"><h4>${esc(t.name)}</h4><p class="qc-note" style="margin:0">${esc(t.desc)}</p><div class="steps">${stepsChips(t.graph)}</div><div><button class="btn btn-primary btn-sm" data-t="${esc(t.key)}">Use this template →</button></div></div>`).join("");
+  const blank=`<div class="tcard"><h4>Start from scratch</h4><p class="qc-note" style="margin:0">An empty canvas with a “New lead” trigger.</p><div><button class="btn btn-outline btn-sm" data-t="">Blank workflow</button></div></div>`;
+  $("tplGrid").innerHTML=cards;$("newGrid").innerHTML=cards+blank;
+  document.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>createFrom(b.dataset.t||null));
+}
+
+/* ------------------------------------------------------------------ test run */
+$("testBtn").onclick=(e)=>{
+  if(e){e.preventDefault();e.stopPropagation()}
+  if(!WF){toast("Please select or create a workflow first",true);return}
+  openModal("testModal");
+  setTimeout(()=>{const p=$("tPhone");if(p)p.focus()},80);
+};
+$("testCancel").onclick=$("testX").onclick=(e)=>{if(e)e.stopPropagation();closeModal("testModal")};
+const tCard=$("testModal").querySelector(".modal-card");
+if(tCard)tCard.onclick=(e)=>e.stopPropagation();
+$("testModal").onclick=(e)=>{if(e.target===$("testModal")&&Date.now()-modalOpenTime>400)closeModal("testModal")};
+
+const nCard=$("newModal").querySelector(".modal-container");
+if(nCard)nCard.onclick=(e)=>e.stopPropagation();
+$("newModal").onclick=(e)=>{if(e.target===$("newModal")&&Date.now()-modalOpenTime>400)closeModal("newModal")};
+$("testGo").onclick=async()=>{
+  const lead={name:$("tName").value.trim(),phone:$("tPhone").value.trim(),email:$("tEmail").value.trim(),interest:$("tInterest").value.trim()};
+  if(!lead.phone&&!lead.email){toast("Enter a phone number or email",true);return}
+  const btn=$("testGo");
+  btn.disabled=true;btn.textContent="Running test...";
+  try{
+    if(dirty&&!(await save())){btn.disabled=false;btn.textContent="Save & run test";return}
+    const r=await api(`/api/v1/workflows/${encodeURIComponent(WF.workflow_id)}/test`,{method:"POST",body:JSON.stringify({lead})});
+    closeModal("testModal");toast("🚀 Test run started!");switchTab("runs");await loadRuns();openRun(r.run_id);
+  }catch(e){toast(e.message,true)}
+  finally{btn.disabled=false;btn.textContent="Save & run test"}
+};
+
+/* ------------------------------------------------------------------ runs */
+const ST={running:"warn",waiting:"warn",completed:"ok",failed:"bad",canceled:"bad",stopped:"bad"};
+async function loadRuns(){
+  if(!WF){$("runRows").innerHTML='<tr><td colspan="4" class="qc-note">No workflow selected.</td></tr>';return}
+  try{const r=await api(`/api/v1/workflows/${encodeURIComponent(WF.workflow_id)}/runs`);
+    $("runRows").innerHTML=r.runs.length?r.runs.map(x=>`<tr class="click" data-r="${esc(x.run_id)}"><td><b>${esc(x.lead.name||x.lead.phone||x.lead.email||"Lead")}</b><div class="qc-note">${esc(x.lead.phone||"")} ${esc(x.lead.email||"")}</div></td><td><span class="pill ${ST[x.status]||""}">${esc(x.status)}</span>${x.is_test?' <span class="pill">test</span>':""}</td><td>${esc((x.call_status||"").replace(/_/g," "))}</td><td>${esc(fmtTime(x.created_at))}</td></tr>`).join(""):'<tr><td colspan="4"><div class="empty-state-box" style="margin:6px 0;padding:28px 16px"><div class="empty-state-icon">📜</div><div class="empty-state-title">No runs yet</div><div class="empty-state-desc" style="margin:0">Use “Test run”, or send a lead to the webhook.</div></div></td></tr>';
+    $("runRows").querySelectorAll("tr.click").forEach(tr=>tr.onclick=()=>openRun(tr.dataset.r));
+  }catch(e){toast(e.message,true)}
+}
+$("refreshRuns").onclick=loadRuns;
+async function openRun(id){
+  clearInterval(pollTimer);
+  let lastStatus=null;
+  const draw=async()=>{const r=await api(`/api/v1/workflows/runs/${encodeURIComponent(id)}`);const lead=r.context.lead||{},call=r.context.call||{};
+    if(lastStatus!==null&&lastStatus!==r.status)loadRuns();lastStatus=r.status;
+    const canCancel=["running","waiting"].includes(r.status);
+    $("runDetail").innerHTML=`<div class="card-header" style="margin-bottom:10px"><div><h3>👤 ${esc(lead.name||lead.phone||"Lead")}</h3><p>${esc(lead.phone||"")} ${esc(lead.email||"")} ${lead.interest?"· "+esc(lead.interest):""}</p></div><div class="qc-row" style="gap:8px"><span class="pill ${ST[r.status]||""}">${esc(r.status)}</span>${canCancel?`<button class="btn btn-outline btn-sm qc-danger" id="cancelRunBtn" style="height:28px;padding:2px 10px;font-weight:700">⏹️ Stop run</button>`:""}</div></div>
+      ${r.next_step_at&&r.status==="running"?`<p class="qc-note">⏱️ Next step at ${esc(fmtTime(r.next_step_at))}</p>`:""}
+      ${call.summary?`<div class="alert muted"><b>📞 Call:</b> ${esc(call.status)} · ${esc(call.temperature||"")}<br>${esc(call.summary)}</div>`:""}
+      <ul class="timeline">${r.log.map(l=>`<li><span class="dot ${esc(l.status)}"></span><div><b>${esc(l.label)}</b> <span class="qc-note">${esc(fmtTime(l.t))}</span><div class="qc-note">${esc(l.detail)}</div></div></li>`).join("")}</ul>`;
+    const cBtn=$("cancelRunBtn");
+    if(cBtn)cBtn.onclick=async()=>{
+      if(!confirm("Stop this workflow run? All pending steps and calls will be cancelled."))return;
+      cBtn.disabled=true;cBtn.textContent="Stopping...";
+      try{
+        await api(`/api/v1/workflows/runs/${encodeURIComponent(id)}/cancel`,{method:"POST"});
+        toast("⏹️ Workflow run stopped");
+        await loadRuns();
+        await draw();
+      }catch(e){toast(e.message,true);cBtn.disabled=false;cBtn.textContent="⏹️ Stop run"}
+    };
+    if(!["running","waiting"].includes(r.status))clearInterval(pollTimer)};
+  try{await draw();pollTimer=setInterval(()=>draw().catch(()=>clearInterval(pollTimer)),4000)}catch(e){toast(e.message,true)}
+}
+let lastW=window.innerWidth;
+window.addEventListener("resize",()=>{drawEdges();if(Math.abs(window.innerWidth-lastW)>200){lastW=window.innerWidth;fitView()}});
+</script>
+</body>
+</html>

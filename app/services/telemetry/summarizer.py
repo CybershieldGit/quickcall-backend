@@ -44,6 +44,12 @@ def schedule_executive_summary(call_id: str, outcome: str = "completed", tenant_
             finalize_call(call_id, res or {}, hist, outcome)
         except Exception as e:  # noqa: BLE001
             print(f"[CRM] Result delivery failed for {call_id}: {e}")
+        try:
+            # Client workflows triggered by "After an inbound call" (no-op for outbound / simulator calls)
+            from app.services.workflows.engine import on_inbound_call_ended
+            on_inbound_call_ended(call_id, tenant_id or _tenant_for_call(call_id), res or {}, hist, outcome)
+        except Exception as e:  # noqa: BLE001
+            print(f"[Workflows] Inbound-call trigger failed for {call_id}: {e}")
 
     try:
         _SUMMARY_EXECUTOR.submit(_run)

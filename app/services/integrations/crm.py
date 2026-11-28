@@ -420,6 +420,13 @@ def _update(request_id: str, **fields):
     with sync_engine.connect() as conn:
         conn.execute(text(f"UPDATE crm_call_requests SET {sets} WHERE request_id = :rid"), params)
         conn.commit()
+    if fields.get("status") in ("completed", "no_answer", "failed", "cancelled"):
+        # Resume any client workflow paused on this call ("Call the lead" -> Completed / Not completed)
+        try:
+            from app.services.workflows.engine import on_call_request_final
+            on_call_request_final(request_id, fields["status"], fields.get("result"))
+        except Exception as e:  # noqa: BLE001
+            print(f"[CRM] Workflow resume failed for {request_id}: {e}")
 
 
 # ------------------------------------------------------------------------- per-call context handoff to the agent
@@ -526,7 +533,10 @@ async def _process_once():
             continue
         from app.services.tenant import entitlements as ent
         tent = await asyncio.to_thread(ent.get_entitlements, tid)
-        if not (tent["features"].get("crm_webhook") and tent["features"].get("outbound_calls")):
+        lead_ctx = ctx if isinstance(ctx, dict) else json.loads(ctx or "{}")
+        # Calls placed by a client workflow need the Workflows feature instead of the CRM webhook feature
+        needed = "workflows" if lead_ctx.get("source") == "workflow" else "crm_webhook"
+        if not (tent["features"].get(needed) and tent["features"].get("outbound_calls")):
             await asyncio.to_thread(_update, rid, status="cancelled", last_error="CRM calling is not enabled on this plan")
             send_callback_async(rid, "call.failed")
             continue
@@ -557,7 +567,6 @@ async def _process_once():
             continue
         if not await asyncio.to_thread(_claim, rid):
             continue
-        lead_ctx = ctx if isinstance(ctx, dict) else json.loads(ctx or "{}")
         lead_ctx["name"] = lead_ctx.get("name") or name
         try:
             info = await sip.make_outbound_call(phone, tenant_id=tid, caller_id=did, call_context={

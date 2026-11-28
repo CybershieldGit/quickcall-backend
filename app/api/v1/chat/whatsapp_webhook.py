@@ -76,6 +76,28 @@ def _verify_twilio_signature(url: str, params: Dict[str, Any], signature_header:
     return hmac.compare_digest(signature_header, expected)
 
 
+def _tenant_for_business_number(number: Optional[str]) -> str:
+    """
+    Tenant that owns the WhatsApp business number a message was sent to (matched against the client's
+    numbers in tenant_phone_numbers / the pool), else DEFAULT_TENANT_ID, else "" (message ignored).
+    Every message used to go to the cloudintellect pilot tenant regardless of which business it was for.
+    """
+    from app.services.tenant.tenant_service import resolve_did_route
+    cleaned = (number or "").replace("whatsapp:", "").strip()
+    if cleaned and not cleaned.startswith("+"):
+        cleaned = "+" + cleaned
+    tid, _ = resolve_did_route(cleaned) if cleaned else (settings.DEFAULT_TENANT_ID, None)
+    return tid or ""
+
+
+async def _dispatch_whatsapp(background_tasks: BackgroundTasks, business_number: Optional[str], from_number: str, user_text: str):
+    tenant_id = await asyncio.to_thread(_tenant_for_business_number, business_number)
+    if not tenant_id:
+        logger.warning(f"[WhatsApp] No tenant owns business number {business_number!r} and DEFAULT_TENANT_ID is unset; message ignored")
+        return
+    background_tasks.add_task(_process_and_reply_whatsapp, from_number=from_number, user_text=user_text, tenant_id=tenant_id)
+
+
 def _signature_required() -> bool:
     # The mock provider is for local development only; real providers must sign their webhooks
     return (settings.WHATSAPP_PROVIDER or "mock").lower() != "mock" or settings.IS_PRODUCTION
@@ -84,7 +106,7 @@ def _signature_required() -> bool:
 async def _process_and_reply_whatsapp(
     from_number: str,
     user_text: str,
-    tenant_id: str = "cloudintellect"
+    tenant_id: str
 ):
     """
     Background worker that runs RAG LLM turn for WhatsApp message and sends reply.
@@ -125,8 +147,12 @@ async def _process_and_reply_whatsapp(
 
         # 2. Escalation Intent
         elif detect_escalation_intent(clean_msg):
-            esc_num = config.get("escalation_number") or getattr(settings, "DEFAULT_ESCALATION_NUMBER", "+919560732274")
-            if curr_lang.startswith("en"):
+            esc_num = config.get("escalation_number") or settings.DEFAULT_ESCALATION_NUMBER
+            if not esc_num:
+                reply = ("Sure, I've asked our team to reach out. They'll call you back on this number shortly."
+                         if curr_lang.startswith("en") else
+                         "Ji zaroor, hamari team aapko jald hi is number par call karegi.")
+            elif curr_lang.startswith("en"):
                 reply = (
                     f"I would be glad to connect you with our senior counselor. "
                     f"You can speak with them directly at {esc_num}, or our team will call you back on this number shortly."
@@ -213,6 +239,7 @@ async def handle_whatsapp_webhook(
         for entry in entries:
             for change in entry.get("changes", []):
                 value = change.get("value", {})
+                business_number = (value.get("metadata") or {}).get("display_phone_number")
                 messages = value.get("messages", [])
                 for msg in messages:
                     from_num = msg.get("from")  # e.g., "919876543210"
@@ -232,12 +259,7 @@ async def handle_whatsapp_webhook(
 
                     if from_num and user_text:
                         logger.info(f"📩 [Meta WhatsApp Inbound] From: +{from_num} | Message: {user_text}")
-                        background_tasks.add_task(
-                            _process_and_reply_whatsapp,
-                            from_number=from_num,
-                            user_text=user_text,
-                            tenant_id="cloudintellect"
-                        )
+                        await _dispatch_whatsapp(background_tasks, business_number, from_num, user_text)
 
         return {"status": "ok", "provider": "meta"}
 
@@ -254,12 +276,7 @@ async def handle_whatsapp_webhook(
         from_num = from_raw.replace("whatsapp:", "").strip()
         if from_num and body_text:
             logger.info(f"📩 [Twilio WhatsApp Inbound] From: {from_num} | Message: {body_text}")
-            background_tasks.add_task(
-                _process_and_reply_whatsapp,
-                from_number=from_num,
-                user_text=body_text,
-                tenant_id="cloudintellect"
-            )
+            await _dispatch_whatsapp(background_tasks, form.get("To", ""), from_num, body_text)
         return Response(content="<Response></Response>", media_type="application/xml")
 
     return {"status": "ignored", "content_type": content_type}

@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.config import settings
-from app.core.auth import get_current_tenant_auth, get_optional_tenant_auth, resolve_tenant_scope, tenant_alias_ids
+from app.core.auth import get_current_tenant_auth, get_optional_tenant_auth, resolve_tenant_scope, verify_tenant_access
 from app.core.rate_limit import enforce_rate_limit
 from app.services.integrations import crm
 from app.services.tenant import entitlements as ent
@@ -75,7 +75,9 @@ async def crm_webhook(
 ):
     """Receives a lead from any CRM and queues an AI call to it. Responds immediately; the call is placed by the queue."""
     tid = tenant_id.strip()
-    authed = bool(auth) and (auth.get("role") != "tenant" or tid in tenant_alias_ids(auth.get("tenant_id", "")))
+    # A logged-in caller must have rights to THIS tenant (resellers: only their own clients); otherwise the
+    # tenant's webhook secret is required. Previously any reseller credential passed for any tenant.
+    authed = bool(auth) and await asyncio.to_thread(verify_tenant_access, tid, auth)
     if not authed and not await asyncio.to_thread(crm.verify_webhook_token, tid, token or x_qwickcall_token):
         raise HTTPException(status_code=401, detail="Invalid or missing CRM webhook token.")
     enforce_rate_limit(f"crm_webhook:{tid}", limit=120, window_seconds=60)

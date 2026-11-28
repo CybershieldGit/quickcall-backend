@@ -1,7 +1,7 @@
 """
 Enterprise TTS Pipeline for QwickCall
-Primary: Deepgram Aura TTS (16-bit Linear PCM for Exotel streaming)
-Fallback: ElevenLabs / Microsoft Edge-TTS Neural Voice
+Primary: Microsoft Edge-TTS Neural Voice (en-IN-NeerjaNeural)
+Fallback: Sarvam AI / ElevenLabs
 """
 import io
 import re
@@ -70,21 +70,36 @@ def get_still_unclear_message(language: Optional[str] = None) -> str:
     return "Abhi bhi aawaz thodi clear nahi aa rahi. Phone thoda paas rakh ke bolenge?"
 
 
-def is_tts_cached(text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None) -> bool:
-    """Checks if audio for this exact text and settings is already cached in RAM (0ms latency, ₹0.00 cost)."""
-    clean_text = clean_text_for_speech(text)
-    if not clean_text:
-        return False
+def _tts_cache_key(clean_text: str, target_sample_rate: int, voice_id: Optional[str] = None) -> str:
+    """RAM audio cache key: the text plus everything that changes how it sounds (engine, voice, acoustics)."""
     engine = getattr(settings, "TTS_ENGINE", "deepgram").lower()
     speaker = getattr(settings, "SARVAM_SPEAKER", "ritu") if engine == "sarvam" else getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
+    agent_voice = resolve_agent_voice(voice_id)
+    if agent_voice:
+        engine, speaker = agent_voice
     use_acoustics = getattr(settings, "ENABLE_OFFICE_ACOUSTICS", False)
     wet_mix = getattr(settings, "OFFICE_ACOUSTICS_WET", 0.0)
     use_headset = getattr(settings, "ENABLE_HEADSET_OFFICE_SOUND", False)
     amb_level = getattr(settings, "OFFICE_AMBIENCE_LEVEL", 0.0) if use_headset else 0.0
-    is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
-    eff_lang = "dg" if (engine in ("deepgram", "deepgram-aura") and not is_hindi) else _detect_sarvam_language(clean_text)
-    cache_key = f"{clean_text.lower().strip()}_{target_sample_rate}_{eff_lang}_{speaker}_{engine}_{use_acoustics}_{wet_mix}_{use_headset}_{amb_level}"
-    return cache_key in _AUDIO_CHUNK_CACHE
+    eff_lang = "dg" if engine in ("deepgram", "deepgram-aura") else _detect_sarvam_language(clean_text)
+    return f"{clean_text.lower().strip()}_{target_sample_rate}_{eff_lang}_{speaker}_{engine}_{use_acoustics}_{wet_mix}_{use_headset}_{amb_level}"
+
+
+def get_cached_pcm(text: str, target_sample_rate: int = 8000, voice_id: Optional[str] = None) -> Optional[List[bytes]]:
+    """The cached PCM chunks for this text in this voice, or None if it has not been synthesised yet."""
+    clean_text = clean_text_for_speech(text)
+    if not clean_text:
+        return None
+    chunks = _AUDIO_CHUNK_CACHE.get(_tts_cache_key(clean_text, target_sample_rate, voice_id))
+    return list(chunks) if chunks else None
+
+
+def is_tts_cached(text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None, voice_id: Optional[str] = None) -> bool:
+    """Checks if audio for this exact text and settings is already cached in RAM (0ms latency, ₹0.00 cost)."""
+    clean_text = clean_text_for_speech(text)
+    if not clean_text:
+        return False
+    return _tts_cache_key(clean_text, target_sample_rate, voice_id) in _AUDIO_CHUNK_CACHE
 
 
 async def warmup_tts():
@@ -124,14 +139,18 @@ async def warmup_tts():
         ]
 
         # Dynamically query active agent greetings from DB
+        agent_greetings: List[Tuple[str, str]] = []
         try:
             from app.db.session import sync_engine
             from sqlalchemy import text
             with sync_engine.connect() as conn:
-                rows = conn.execute(text("SELECT greeting FROM agents WHERE is_active = true")).fetchall()
+                rows = conn.execute(text("SELECT greeting, voice_id FROM agents WHERE is_active = true")).fetchall()
                 for r in rows:
-                    if r[0] and r[0].strip() and r[0].strip() not in common_greetings:
-                        common_greetings.append(r[0].strip())
+                    if r[0] and r[0].strip():
+                        if resolve_agent_voice(r[1]):
+                            agent_greetings.append((r[0].strip(), r[1]))  # cached in that agent's own voice
+                        elif r[0].strip() not in common_greetings:
+                            common_greetings.append(r[0].strip())
                 # Tenant-configured fast-path phrases (identity, farewell, fee deflection, ...)
                 import json as _json
                 cfg_rows = conn.execute(text("SELECT business_rules FROM tenant_config WHERE is_active = true")).fetchall()
@@ -145,6 +164,9 @@ async def warmup_tts():
 
         for greeting in common_greetings:
             async for _ in stream_synthesize_pcm(greeting, target_sample_rate=8000):
+                pass
+        for greeting, voice in agent_greetings:
+            async for _ in stream_synthesize_pcm(greeting, target_sample_rate=8000, voice_id=voice):
                 pass
         print(f"[TTSEngine] Warmup complete: {len(_AUDIO_CHUNK_CACHE)} static greetings & fail-safe emergency prompts pre-cached in RAM (0 API cost on playback).")
     except Exception as e:
@@ -160,12 +182,9 @@ async def keepalive_ping_tts():
         pass
     try:
         client = _get_http_client()
-        if getattr(settings, "TTS_ENGINE", "deepgram").lower() == "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
+        if getattr(settings, "TTS_ENGINE", "edge-tts").lower() == "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
             headers = {"api-subscription-key": settings.SARVAM_API_KEY}
             await client.options("https://api.sarvam.ai/text-to-speech", headers=headers)
-        elif settings.DEEPGRAM_API_KEY:
-            headers = {"Authorization": f"Token {settings.DEEPGRAM_API_KEY}"}
-            await client.head("https://api.deepgram.com/v1/projects", headers=headers)
     except Exception:
         pass
 
@@ -365,13 +384,15 @@ def is_indic_text(text: str) -> bool:
     return _detect_sarvam_language(text) != "en-IN"
 
 
-async def _stream_edge_tts_pcm(text: str, target_sample_rate: int = 8000):
+async def _stream_edge_tts_pcm(text: str, target_sample_rate: int = 8000, voice: Optional[str] = None):
     """
     True real-time streaming TTS generator for Microsoft Neural Voice.
     Yields 640-byte 16-bit linear PCM audio chunks the instant MP3 packets arrive,
-    eliminating batch waiting latency.
+    eliminating batch waiting latency. `voice` is the agent's chosen Edge voice; without one the configured default is used.
     """
-    if any('\u0900' <= char <= '\u097F' for char in text):
+    if voice:
+        pass
+    elif not getattr(settings, "IS_PRODUCTION", False) and any('\u0900' <= char <= '\u097F' for char in text):
         voice = getattr(settings, "EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
     else:
         voice = getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
@@ -415,11 +436,12 @@ async def _synthesize_edge_tts_pcm(text: str, target_sample_rate: int = 8000) ->
     return b"".join(chunks)
 
 
-async def _synthesize_sarvam_rest_pcm(clean_text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None) -> bytes:
+async def _synthesize_sarvam_rest_pcm(clean_text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None,
+                                      speaker: Optional[str] = None) -> bytes:
     """Fallback: HTTP REST synthesis via Sarvam AI."""
     if not getattr(settings, "SARVAM_API_KEY", None):
         return b""
-    speaker = getattr(settings, "SARVAM_SPEAKER", "ritu")
+    speaker = speaker or getattr(settings, "SARVAM_SPEAKER", "ritu")
     model = getattr(settings, "SARVAM_MODEL", "bulbul:v3")
     lang = language_code or _detect_sarvam_language(clean_text)
     url = "https://api.sarvam.ai/text-to-speech"
@@ -480,9 +502,9 @@ class SarvamTTSSocketPool:
         self._refilling: set = set()
 
     @staticmethod
-    def _key(lang: str) -> tuple:
+    def _key(lang: str, speaker: Optional[str] = None) -> tuple:
         params = _sarvam_voice_params()
-        return (lang, getattr(settings, "SARVAM_SPEAKER", "ritu"), getattr(settings, "SARVAM_MODEL", "bulbul:v3"),
+        return (lang, speaker or getattr(settings, "SARVAM_SPEAKER", "ritu"), getattr(settings, "SARVAM_MODEL", "bulbul:v3"),
                 params.get("pace"), params.get("temperature"))
 
     def _fresh(self, sock: _SarvamSocket) -> bool:
@@ -494,41 +516,41 @@ class SarvamTTSSocketPool:
         return (is_open and now - sock.created < self.MAX_AGE_S and now - sock.last_used < self.MAX_IDLE_S
                 and sock.chars < self.MAX_CHARS)
 
-    async def _connect(self, lang: str) -> _SarvamSocket:
+    async def _connect(self, lang: str, speaker: Optional[str] = None) -> _SarvamSocket:
         url = f"wss://api.sarvam.ai/text-to-speech/ws?model={getattr(settings, 'SARVAM_MODEL', 'bulbul:v3')}&send_completion_event=true"
         ws = await websockets.connect(
             url, additional_headers={"Api-Subscription-Key": settings.SARVAM_API_KEY},
             ping_interval=15, ping_timeout=10, close_timeout=2, open_timeout=4,
         )
         await ws.send(json.dumps({"type": "config", "data": {
-            "language_code": lang, "speaker": getattr(settings, "SARVAM_SPEAKER", "ritu"), **_sarvam_voice_params(),
+            "language_code": lang, "speaker": speaker or getattr(settings, "SARVAM_SPEAKER", "ritu"), **_sarvam_voice_params(),
         }}))
         return _SarvamSocket(ws)
 
-    async def acquire(self, lang: str) -> Tuple[_SarvamSocket, bool]:
+    async def acquire(self, lang: str, speaker: Optional[str] = None) -> Tuple[_SarvamSocket, bool]:
         """Returns (socket, was_warm)."""
-        key = self._key(lang)
+        key = self._key(lang, speaker)
         idle = self._idle.setdefault(key, [])
         while idle:
             sock = idle.pop()
             if self._fresh(sock):
-                self._schedule_refill(lang)
+                self._schedule_refill(lang, speaker)
                 return sock, True
             asyncio.ensure_future(self._close(sock))
-        sock = await self._connect(lang)
-        self._schedule_refill(lang)
+        sock = await self._connect(lang, speaker)
+        self._schedule_refill(lang, speaker)
         return sock, False
 
-    def release(self, sock: _SarvamSocket, lang: str, reusable: bool):
+    def release(self, sock: _SarvamSocket, lang: str, reusable: bool, speaker: Optional[str] = None):
         sock.last_used = time.monotonic()
-        idle = self._idle.setdefault(self._key(lang), [])
+        idle = self._idle.setdefault(self._key(lang, speaker), [])
         if reusable and self._fresh(sock) and len(idle) < self.IDLE_PER_KEY:
             idle.append(sock)
         else:
             asyncio.ensure_future(self._close(sock))
 
-    def _schedule_refill(self, lang: str):
-        key = self._key(lang)
+    def _schedule_refill(self, lang: str, speaker: Optional[str] = None):
+        key = self._key(lang, speaker)
         if key in self._refilling:
             return
         self._refilling.add(key)
@@ -538,7 +560,7 @@ class SarvamTTSSocketPool:
                 idle = self._idle.setdefault(key, [])
                 idle[:] = [s for s in idle if self._fresh(s)]
                 while len(idle) < self.IDLE_PER_KEY:
-                    idle.append(await self._connect(lang))
+                    idle.append(await self._connect(lang, speaker))
             except Exception as e:  # noqa: BLE001
                 print(f"[TTSEngine] Sarvam socket pool refill failed ({lang}): {e}")
             finally:
@@ -550,7 +572,9 @@ class SarvamTTSSocketPool:
             self._refilling.discard(key)
 
     async def prewarm(self, langs=("en-IN", "hi-IN")):
-        if not getattr(settings, "SARVAM_API_KEY", None):
+        # Only keep Sarvam sockets open when Sarvam is the configured voice. In development (TTS_ENGINE=edge-tts) the
+        # constant handshakes wasted time and, with no Sarvam credit, timed out every few seconds.
+        if not getattr(settings, "SARVAM_API_KEY", None) or getattr(settings, "TTS_ENGINE", "edge-tts").lower() != "sarvam":
             return
         for lang in langs:
             self._schedule_refill(lang)
@@ -571,7 +595,8 @@ class SarvamTTSSocketPool:
 SARVAM_SOCKET_POOL = SarvamTTSSocketPool()
 
 
-async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None):
+async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None,
+                                speaker: Optional[str] = None):
     """
     Streaming TTS over a pooled Sarvam WebSocket. Yields 640-byte 16-bit PCM chunks as MP3 frames arrive.
     Falls back to REST only if nothing was spoken yet (falling back mid-sentence used to replay the start).
@@ -585,7 +610,7 @@ async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000,
         sock = None
         completed = False
         try:
-            sock, was_warm = await SARVAM_SOCKET_POOL.acquire(lang)
+            sock, was_warm = await SARVAM_SOCKET_POOL.acquire(lang, speaker)
             ws = sock.ws
             await ws.send(json.dumps({"type": "text", "data": {"text": clean_text}}))
             await ws.send(json.dumps({"type": "flush"}))
@@ -634,13 +659,13 @@ async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000,
             # Only a socket that finished its utterance cleanly goes back to the pool: one abandoned mid-sentence
             # (barge-in, error) would deliver the rest of the old audio to the next sentence.
             if sock is not None:
-                SARVAM_SOCKET_POOL.release(sock, lang, reusable=completed)
+                SARVAM_SOCKET_POOL.release(sock, lang, reusable=completed, speaker=speaker)
         if emitted_any or completed:
             return
         # A pooled socket can be silently dead (server-side idle close): retry once on a fresh one.
 
     print(f"[TTSEngine] Sarvam WS produced no audio for '{clean_text[:30]}...', falling back to REST")
-    rest_pcm = await _synthesize_sarvam_rest_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=lang)
+    rest_pcm = await _synthesize_sarvam_rest_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=lang, speaker=speaker)
     if rest_pcm:
         for chunk in chunk_pcm_audio(rest_pcm, chunk_size=640):
             yield chunk
@@ -668,56 +693,24 @@ async def synthesize_pcm(text: str, target_sample_rate: int = 8000, language_cod
     """
     Synthesizes speech into 16-bit Linear PCM (mono, little-endian) at target_sample_rate (default 8000Hz for Exotel/SIP).
     Controlled by settings.TTS_ENGINE:
-    1. 'deepgram' -> Deepgram Aura TTS (default for development & testing)
-    2. 'sarvam'   -> Sarvam AI (ritu, bulbul:v3 via WebSocket streaming or REST - production Indian voice)
-    3. 'edge-tts' -> Microsoft Neural Voice (en-IN-NeerjaNeural / hi-IN-SwaraNeural) [Zero cost, studio quality]
+    1. 'edge-tts' -> Microsoft Neural Voice (en-IN-NeerjaNeural) [Default for dev & production]
+    2. 'sarvam'   -> Sarvam AI (ritu, bulbul:v3 via WebSocket streaming or REST)
     """
     clean_text = clean_text_for_speech(text)
     if not clean_text:
         return b""
 
-    engine = getattr(settings, "TTS_ENGINE", "deepgram").lower()
+    engine = getattr(settings, "TTS_ENGINE", "edge-tts").lower()
     is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
 
-    # 1. Primary when deepgram (only for pure English, never for Hindi/Hinglish as Deepgram Aura is American English)
-    if engine == "deepgram" and not is_hindi and settings.DEEPGRAM_API_KEY:
-        voice_model = getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
-        url = f"https://api.deepgram.com/v1/speak?model={voice_model}&encoding=linear16&sample_rate={target_sample_rate}&container=none"
-        headers = {
-            "Authorization": f"Token {settings.DEEPGRAM_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        payload = {"text": clean_text}
-        
-        for attempt in range(2):
-            try:
-                client = _get_http_client()
-                res = await client.post(url, headers=headers, json=payload)
-                if res.status_code == 200 and len(res.content) > 0:
-                    cleaned = clean_pcm_audio(res.content) + (b"\x00" * 640 * 3)
-                    return _postprocess_pcm(cleaned, target_sample_rate)
-                else:
-                    print(f"[TTSEngine] Deepgram Aura TTS error ({res.status_code}): {res.text}")
-                    break
-            except RuntimeError as re:
-                if "Event loop is closed" in str(re):
-                    global _HTTP_CLIENT
-                    _HTTP_CLIENT = None
-                    continue
-                print(f"[TTSEngine] Deepgram TTS runtime error: {re}")
-                break
-            except Exception as e:
-                print(f"[TTSEngine] Deepgram TTS error: {e}")
-                break
-
-    # 2. Primary when edge-tts: Microsoft Neural Voice (en-IN-NeerjaNeural / hi-IN-SwaraNeural)
-    if engine in ("edge-tts", "edgetts", "microsoft"):
+    # 1. Primary when edge-tts or production: Microsoft Neural Voice (en-IN-NeerjaNeural)
+    if engine in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):
         pcm = await _synthesize_edge_tts_pcm(clean_text, target_sample_rate=target_sample_rate)
         if pcm:
             return _postprocess_pcm(pcm, target_sample_rate)
 
-    # 3. Primary when sarvam (Production) OR Indic text fallback (Hindi/Hinglish)
-    if (engine == "sarvam" or is_hindi) and getattr(settings, "SARVAM_API_KEY", None):
+    # 2. Primary when sarvam (non-prod) OR Indic text fallback
+    if engine == "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
         eff_lang = "hi-IN" if is_hindi else (language_code or _detect_sarvam_language(clean_text))
         chunks = []
         async for c in _stream_sarvam_ws_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=eff_lang):
@@ -728,30 +721,6 @@ async def synthesize_pcm(text: str, target_sample_rate: int = 8000, language_cod
         rest_pcm = await _synthesize_sarvam_rest_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=eff_lang)
         if rest_pcm:
             return _postprocess_pcm(rest_pcm, target_sample_rate)
-
-    # 4. Fallback to Deepgram Aura TTS if not already attempted
-    if engine != "deepgram" and settings.DEEPGRAM_API_KEY:
-        voice_model = getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
-        url = f"https://api.deepgram.com/v1/speak?model={voice_model}&encoding=linear16&sample_rate={target_sample_rate}&container=none"
-        headers = {
-            "Authorization": f"Token {settings.DEEPGRAM_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        payload = {"text": clean_text}
-        
-        for attempt in range(2):
-            try:
-                client = _get_http_client()
-                res = await client.post(url, headers=headers, json=payload)
-                if res.status_code == 200 and len(res.content) > 0:
-                    cleaned = clean_pcm_audio(res.content) + (b"\x00" * 640 * 3)
-                    return _postprocess_pcm(cleaned, target_sample_rate)
-                else:
-                    print(f"[TTSEngine] Deepgram Aura TTS fallback error ({res.status_code}): {res.text}")
-                    break
-            except Exception as e:
-                print(f"[TTSEngine] Deepgram TTS error: {e}")
-                break
 
     # 5. Fallback: ElevenLabs TTS if configured
     if settings.ELEVENLABS_API_KEY and settings.ELEVENLABS_API_KEY != "your_elevenlabs_api_key_here":
@@ -821,7 +790,142 @@ async def _trim_tts_silence(chunks, chunk_bytes: int = 640):
         yield c
 
 
-async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None):
+# ---------------------------------------------------------------------------------------------------------------
+# Per-agent voice. The voice saved on an agent decides the engine for its calls: Edge voices end in "Neural",
+# Sarvam voices start with "bulbul:", Deepgram Aura voices with "aura-", anything else is an ElevenLabs voice id.
+# Agents without a voice ("default") keep the platform-wide TTS_ENGINE behaviour.
+# ---------------------------------------------------------------------------------------------------------------
+_SARVAM_MALE = {"aditya", "ashutosh", "rahul", "rohan", "amit", "dev", "ratan", "varun", "manan", "sumit", "kabir", "aayan",
+                "shubh", "advait", "anand", "tarun", "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham",
+                "aarav", "abhilash", "karun", "hitesh"}
+_MALE_VOICES = {"en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "en-US-AndrewNeural", "en-US-GuyNeural", "en-US-BrianNeural",
+                *{f"bulbul:{n}" for n in _SARVAM_MALE}, "aura-orion-en", "aura-arcas-en",
+                "aura-perseus-en", "aura-angus-en", "aura-orpheus-en", "aura-helios-en", "aura-zeus-en",
+                "pNInz6obpgDQGcFmaJgB", "ErXwobaYiN019PkySvjV", "TxGEqnHWrfWFTfGW9XjX", "VR6AewLTigWG4xSOukaG"}
+# When an engine is failing (no key, no credit, outage) it is skipped for a while, so every sentence of a call does not
+# wait on it again; its sentences are spoken by Edge in a voice of the same gender instead.
+_ENGINE_DOWN_UNTIL: Dict[str, float] = {}
+_ENGINE_DOWN_S = 120.0
+
+
+def resolve_agent_voice(voice_id: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(engine, voice) for an agent's saved voice id, or None for 'use the platform default'."""
+    v = (voice_id or "").strip()
+    if not v or v.lower() == "default":
+        return None
+    if v.endswith("Neural"):
+        return ("edge", v)
+    if v.startswith("bulbul:"):
+        return ("sarvam", v.split(":", 1)[1])
+    if v.startswith("aura"):
+        return ("deepgram", v)
+    return ("elevenlabs", v)
+
+
+def _edge_voice_for(voice_id: Optional[str], text: str) -> str:
+    """The Edge voice to speak `text` for this agent: its own Edge voice, or the same-gender Indian voice. Hindi written
+    in Devanagari goes to the Hindi voice of the same gender, since English voices can't read it."""
+    male = (voice_id or "") in _MALE_VOICES
+    devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
+    if voice_id and voice_id.endswith("Neural"):
+        if devanagari and not voice_id.startswith("hi-"):
+            return "hi-IN-MadhurNeural" if male else "hi-IN-SwaraNeural"
+        return voice_id
+    if devanagari:
+        return "hi-IN-MadhurNeural" if male else getattr(settings, "EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
+    return "en-IN-PrabhatNeural" if male else getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
+
+
+def _engine_available(engine: str) -> bool:
+    if engine == "edge":
+        return True
+    key = {"sarvam": "SARVAM_API_KEY", "deepgram": "DEEPGRAM_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY"}.get(engine)
+    if not key or not getattr(settings, key, None):
+        return False
+    return _ENGINE_DOWN_UNTIL.get(engine, 0.0) <= time.monotonic()
+
+
+def _mark_engine_down(engine: str):
+    if engine != "edge":
+        _ENGINE_DOWN_UNTIL[engine] = time.monotonic() + _ENGINE_DOWN_S
+        print(f"[TTSEngine] {engine} produced no audio; using Edge for the next {_ENGINE_DOWN_S:.0f}s")
+
+
+async def _stream_deepgram_pcm(text: str, model: str, target_sample_rate: int = 8000):
+    """Deepgram Aura streaming TTS, raw 16-bit PCM at the call's sample rate, in 640-byte chunks."""
+    url = f"https://api.deepgram.com/v1/speak?model={model}&encoding=linear16&sample_rate={target_sample_rate}&container=none"
+    headers = {"Authorization": f"Token {settings.DEEPGRAM_API_KEY}", "Content-Type": "application/json"}
+    client = _get_http_client()
+    try:
+        async with client.stream("POST", url, headers=headers, json={"text": text}, timeout=12.0) as response:
+            if response.status_code != 200:
+                body = await response.aread()
+                print(f"[TTSEngine] Deepgram Aura error ({response.status_code}): {body.decode('utf-8', errors='ignore')[:200]}")
+                return
+            buffer = bytearray()
+            async for chunk in response.aiter_bytes():
+                buffer.extend(chunk)
+                while len(buffer) >= 640:
+                    out = bytes(buffer[:640])
+                    del buffer[:640]
+                    yield out
+            if buffer:
+                yield bytes(buffer) + b"\x00" * ((640 - len(buffer) % 640) % 640)
+    except Exception as e:
+        print(f"[TTSEngine] Deepgram Aura exception: {e}")
+
+
+async def _stream_elevenlabs_pcm(text: str, voice: str, target_sample_rate: int = 8000):
+    fmt = "pcm_8000" if target_sample_rate == 8000 else ("pcm_16000" if target_sample_rate == 16000 else "pcm_24000")
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format={fmt}"
+    headers = {"xi-api-key": settings.ELEVENLABS_API_KEY, "Content-Type": "application/json"}
+    payload = {"text": text, "model_id": getattr(settings, "ELEVENLABS_MODEL_ID", "eleven_turbo_v2_5"),
+               "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}}
+    client = _get_http_client()
+    try:
+        async with client.stream("POST", url, headers=headers, json=payload, timeout=12.0) as response:
+            if response.status_code != 200:
+                body = await response.aread()
+                print(f"[TTSEngine] ElevenLabs error ({response.status_code}): {body.decode('utf-8', errors='ignore')[:200]}")
+                return
+            buffer = bytearray()
+            async for chunk in response.aiter_bytes():
+                buffer.extend(chunk)
+                while len(buffer) >= 640:
+                    out = bytes(buffer[:640])
+                    del buffer[:640]
+                    yield out
+            if buffer:
+                yield bytes(buffer) + b"\x00" * ((640 - len(buffer) % 640) % 640)
+    except Exception as e:
+        print(f"[TTSEngine] ElevenLabs exception: {e}")
+
+
+async def _agent_voice_chunks(clean_text: str, voice_id: str, target_sample_rate: int, language_code: Optional[str]):
+    """Speak with the agent's own engine and voice; if that engine yields nothing, Edge finishes the sentence."""
+    engine, voice = resolve_agent_voice(voice_id)
+    if engine != "edge" and _engine_available(engine):
+        if engine == "sarvam":
+            src = _stream_sarvam_ws_pcm(clean_text, target_sample_rate=target_sample_rate,
+                                        language_code=language_code or _detect_sarvam_language(clean_text), speaker=voice)
+        elif engine == "deepgram":
+            src = _stream_deepgram_pcm(clean_text, voice, target_sample_rate)
+        else:
+            src = _stream_elevenlabs_pcm(clean_text, voice, target_sample_rate)
+        emitted = False
+        async for chunk in src:
+            emitted = True
+            yield chunk
+        if emitted:
+            return
+        _mark_engine_down(engine)
+    async for chunk in _stream_edge_tts_pcm(clean_text, target_sample_rate=target_sample_rate,
+                                            voice=_edge_voice_for(voice_id, clean_text)):
+        yield chunk
+
+
+async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, language_code: Optional[str] = None,
+                                voice_id: Optional[str] = None):
     """
     Real-time streaming TTS generator with RAM audio caching & live office room acoustic modeling.
     Yields 16-bit linear PCM audio chunks (multiples of 640 bytes).
@@ -834,14 +938,14 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
     if not clean_text:
         return
 
-    engine = getattr(settings, "TTS_ENGINE", "deepgram").lower()
-    speaker = getattr(settings, "SARVAM_SPEAKER", "ritu") if engine == "sarvam" else getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
+    agent_voice = resolve_agent_voice(voice_id)
+    engine = getattr(settings, "TTS_ENGINE", "deepgram").lower()  # platform default, used when the agent has no voice
     use_acoustics = getattr(settings, "ENABLE_OFFICE_ACOUSTICS", False)
     wet_mix = getattr(settings, "OFFICE_ACOUSTICS_WET", 0.0)
     use_headset = getattr(settings, "ENABLE_HEADSET_OFFICE_SOUND", False)
     amb_level = getattr(settings, "OFFICE_AMBIENCE_LEVEL", 0.0) if use_headset else 0.0
-    eff_lang = "dg" if engine in ("deepgram", "deepgram-aura") else _detect_sarvam_language(clean_text)
-    cache_key = f"{clean_text.lower().strip()}_{target_sample_rate}_{eff_lang}_{speaker}_{engine}_{use_acoustics}_{wet_mix}_{use_headset}_{amb_level}"
+    # The cache is per voice, so one agent's audio is never replayed in another agent's call
+    cache_key = _tts_cache_key(clean_text, target_sample_rate, voice_id)
 
     # 0. Check in-memory audio chunk cache (0ms latency, 0 API cost)
     if cache_key in _AUDIO_CHUNK_CACHE:
@@ -866,13 +970,17 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
     is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
 
     async def _raw_chunk_generator():
+        if agent_voice:
+            async for chunk in _agent_voice_chunks(clean_text, voice_id, target_sample_rate, language_code):
+                yield chunk
+            return
         # 1. Primary when elevenlabs: ElevenLabs Streaming Low-Latency PCM
         if engine == "elevenlabs" and settings.ELEVENLABS_API_KEY:
             eleven_emitted = False
-            voice_id = getattr(settings, "ELEVENLABS_VOICE_ID", "Xb7hH8MSUJpSbSDYk0k2")
+            eleven_voice = getattr(settings, "ELEVENLABS_VOICE_ID", "Xb7hH8MSUJpSbSDYk0k2")
             model_id = getattr(settings, "ELEVENLABS_MODEL_ID", "eleven_turbo_v2_5")
             fmt = "pcm_8000" if target_sample_rate == 8000 else "pcm_16000"
-            url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format={fmt}"
+            url = f"https://api.elevenlabs.io/v1/text-to-speech/{eleven_voice}/stream?output_format={fmt}"
             headers = {
                 "xi-api-key": settings.ELEVENLABS_API_KEY,
                 "Content-Type": "application/json"
@@ -909,7 +1017,8 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
                 return
 
         # 2. Primary when sarvam (Production 100% Real Indian Voice): Sarvam AI WebSocket
-        if (engine == "sarvam" or (is_hindi and engine not in ("deepgram", "elevenlabs"))) and getattr(settings, "SARVAM_API_KEY", None):
+        # Sarvam only when it is the configured engine (production); development stays on Edge for every language
+        if engine == "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
             sarvam_emitted = False
             eff_lang = language_code or _detect_sarvam_language(clean_text)
             async for chunk in _stream_sarvam_ws_pcm(clean_text, target_sample_rate=target_sample_rate, language_code=eff_lang):
@@ -918,107 +1027,11 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
             if sarvam_emitted:
                 return
 
-        # 3. Primary when deepgram: Deepgram Aura TTS
-        if engine == "deepgram" and settings.DEEPGRAM_API_KEY:
-            deepgram_emitted = False
-            voice_model = getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
-            url = f"https://api.deepgram.com/v1/speak?model={voice_model}&encoding=linear16&sample_rate={target_sample_rate}&container=none"
-            headers = {
-                "Authorization": f"Token {settings.DEEPGRAM_API_KEY}",
-                "Content-Type": "application/json"
-            }
-            payload = {"text": clean_text}
-
-            for attempt in range(2):
-                client = _get_http_client()
-                try:
-                    async with client.stream("POST", url, headers=headers, json=payload) as response:
-                        if response.status_code == 200:
-                            buffer = bytearray()
-                            is_first_chunk = True
-                            async for chunk in response.aiter_bytes():
-                                buffer.extend(chunk)
-                                while len(buffer) >= 640:
-                                    send_chunk = bytes(buffer[:640])
-                                    del buffer[:640]
-                                    if is_first_chunk:
-                                        send_chunk = clean_pcm_audio(send_chunk, fade_samples=20)
-                                        is_first_chunk = False
-                                    deepgram_emitted = True
-                                    yield send_chunk
-                            if buffer:
-                                remainder = len(buffer) % 320
-                                remainder_bytes = b"\x00" * (320 - remainder) if remainder != 0 else b""
-                                final_chunk = bytes(buffer) + remainder_bytes
-                                if is_first_chunk:
-                                    final_chunk = clean_pcm_audio(final_chunk, fade_samples=20)
-                                deepgram_emitted = True
-                                yield final_chunk
-                            return
-                        else:
-                            print(f"[TTSEngine] Deepgram streaming TTS error ({response.status_code}): {await response.aread()}")
-                            break
-                except Exception as e:
-                    global _HTTP_CLIENT
-                    if _HTTP_CLIENT is not None:
-                        try:
-                            await _HTTP_CLIENT.aclose()
-                        except Exception:
-                            pass
-                        _HTTP_CLIENT = None
-                    if attempt == 0:
-                        continue
-                    print(f"[TTSEngine] Deepgram stream exception: {e}")
-            if deepgram_emitted:
-                return
-
-        # 3. Primary when edge-tts: Microsoft Neural Voice (Neerja / Swara)
-        if engine in ("edge-tts", "edgetts", "microsoft"):
+        # 3. Primary when edge-tts or production: Microsoft Neural Voice (en-IN-NeerjaNeural)
+        if engine in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):
             async for chunk in _stream_edge_tts_pcm(clean_text, target_sample_rate=target_sample_rate):
                 yield chunk
             return
-
-        # 4. Fallback to Deepgram Aura TTS if not already attempted
-        if engine != "deepgram" and settings.DEEPGRAM_API_KEY:
-            voice_model = getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
-            url = f"https://api.deepgram.com/v1/speak?model={voice_model}&encoding=linear16&sample_rate={target_sample_rate}&container=none"
-            headers = {
-                "Authorization": f"Token {settings.DEEPGRAM_API_KEY}",
-                "Content-Type": "application/json"
-            }
-            payload = {"text": clean_text}
-
-            for attempt in range(2):
-                client = _get_http_client()
-                try:
-                    async with client.stream("POST", url, headers=headers, json=payload) as response:
-                        if response.status_code == 200:
-                            buffer = bytearray()
-                            is_first_chunk = True
-                            async for chunk in response.aiter_bytes():
-                                buffer.extend(chunk)
-                                while len(buffer) >= 640:
-                                    send_chunk = bytes(buffer[:640])
-                                    del buffer[:640]
-                                    if is_first_chunk:
-                                        send_chunk = clean_pcm_audio(send_chunk, fade_samples=20)
-                                        is_first_chunk = False
-                                    yield send_chunk
-                            if buffer:
-                                remainder = len(buffer) % 320
-                                remainder_bytes = b"\x00" * (320 - remainder) if remainder != 0 else b""
-                                final_chunk = bytes(buffer) + remainder_bytes
-                                if is_first_chunk:
-                                    final_chunk = clean_pcm_audio(final_chunk, fade_samples=20)
-                                yield final_chunk
-                            return
-                        else:
-                            print(f"[TTSEngine] Deepgram fallback streaming TTS error ({response.status_code}): {await response.aread()}")
-                            break
-                except Exception as e:
-                    if attempt == 0:
-                        continue
-                    print(f"[TTSEngine] Deepgram fallback stream exception: {e}")
 
         # Fallback to non-streaming synthesize_pcm if streaming fails or other engine selected
         raw_pcm = await synthesize_pcm(clean_text, target_sample_rate=target_sample_rate)
@@ -1061,18 +1074,14 @@ async def generate_speech(text: str, voice_name: Optional[str] = None) -> bytes:
     if not clean_text:
         clean_text = "Hello from Cloud Intellect."
 
-    engine = getattr(settings, "TTS_ENGINE", "deepgram").lower()
+    engine = getattr(settings, "TTS_ENGINE", "edge-tts").lower()
 
-    # 1. Deepgram Aura TTS (Fastest & Cost-Effective for Development & Testing)
-    if engine in ("deepgram", "deepgram-aura") and settings.DEEPGRAM_API_KEY:
-        try:
-            audio_bytes = await _generate_deepgram_speech(clean_text)
-            if audio_bytes:
-                return audio_bytes
-        except Exception as e:
-            print(f"[TTSEngine] Deepgram speech generation error: {e}")
+    # 1. Edge-TTS (Default for dev & production: en-IN-NeerjaNeural)
+    if engine in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):
+        selected_voice = voice_name or getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
+        return await _generate_edge_tts_speech(clean_text, selected_voice)
 
-    # 2. Sarvam AI (Production Indian Regional Voice)
+    # 2. Sarvam AI
     if engine == "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
         try:
             audio_bytes = await _generate_sarvam_speech(clean_text)
@@ -1081,28 +1090,10 @@ async def generate_speech(text: str, voice_name: Optional[str] = None) -> bytes:
         except Exception as e:
             print(f"[TTSEngine] Sarvam TTS error: {e}. Falling back...")
 
-    # 3. Edge-TTS if configured
-    if engine in ("edge-tts", "edgetts", "microsoft"):
-        selected_voice = voice_name or (
-            getattr(settings, "EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
-            if any('\u0900' <= c <= '\u097F' for c in clean_text)
-            else getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
-        )
-        return await _generate_edge_tts_speech(clean_text, selected_voice)
-
     # Fallback to Sarvam AI if not already tried
     if engine != "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
         try:
             audio_bytes = await _generate_sarvam_speech(clean_text)
-            if audio_bytes:
-                return audio_bytes
-        except Exception:
-            pass
-
-    # Fallback to Deepgram Aura TTS if not already tried
-    if engine not in ("deepgram", "deepgram-aura") and settings.DEEPGRAM_API_KEY:
-        try:
-            audio_bytes = await _generate_deepgram_speech(clean_text)
             if audio_bytes:
                 return audio_bytes
         except Exception:
@@ -1118,7 +1109,7 @@ async def generate_speech(text: str, voice_name: Optional[str] = None) -> bytes:
             print(f"[TTSEngine] ElevenLabs TTS error: {e}. Falling back to Edge-TTS.")
 
     # Edge-TTS Fallback (Zero cost, high quality)
-    return await _generate_edge_tts_speech(clean_text, voice_name)
+    return await _generate_edge_tts_speech(clean_text, voice_name or getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural"))
 
 
 async def _generate_sarvam_speech(text: str, speaker: Optional[str] = None, language_code: Optional[str] = None) -> Optional[bytes]:
@@ -1177,39 +1168,62 @@ async def _generate_elevenlabs_speech(text: str) -> Optional[bytes]:
         return None
 
 
+_PREVIEW_MP3_CACHE: OrderedDict = OrderedDict()
+MAX_PREVIEW_MP3_CACHE: int = 200
+
+
 async def _generate_edge_tts_speech(text: str, voice_name: str) -> bytes:
     """Uses edge-tts to generate MP3 audio with zero API keys required."""
+    cache_key = f"{voice_name}:{text}"
+    if cache_key in _PREVIEW_MP3_CACHE:
+        _PREVIEW_MP3_CACHE.move_to_end(cache_key)
+        return _PREVIEW_MP3_CACHE[cache_key]
     communicate = edge_tts.Communicate(text, voice_name)
     audio_data = bytearray()
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
             audio_data.extend(chunk["data"])
-    return bytes(audio_data)
+    result = bytes(audio_data)
+    if result:
+        _PREVIEW_MP3_CACHE[cache_key] = result
+        if len(_PREVIEW_MP3_CACHE) > MAX_PREVIEW_MP3_CACHE:
+            _PREVIEW_MP3_CACHE.popitem(last=False)
+    return result
 
 
-async def _generate_deepgram_speech(text: str, model: Optional[str] = None) -> Optional[bytes]:
-    """Generates MP3 audio using Deepgram Aura TTS for testing endpoints."""
-    if not settings.DEEPGRAM_API_KEY:
-        return None
-    voice_model = model or getattr(settings, "DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
-    url = f"https://api.deepgram.com/v1/speak?model={voice_model}"
-    headers = {
-        "Authorization": f"Token {settings.DEEPGRAM_API_KEY}",
-        "Content-Type": "application/json"
-    }
-    client = _get_http_client()
-    res = await client.post(url, headers=headers, json={"text": text})
-    if res.status_code == 200 and len(res.content) > 0:
-        return res.content
+async def stream_edge_tts_mp3(text: str, voice_name: Optional[str] = None):
+    """Streams Edge-TTS MP3 chunks immediately as they arrive (eliminates 2-3s full-buffer wait)."""
+    clean_text = clean_text_for_speech(text) or "Hello! I am your AI conversational agent."
+    if voice_name and "Neural" in voice_name and not getattr(settings, "IS_PRODUCTION", False):
+        selected_voice = voice_name
+    elif not getattr(settings, "IS_PRODUCTION", False) and any('\u0900' <= ch <= '\u097F' for ch in clean_text):
+        selected_voice = getattr(settings, "EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
     else:
-        print(f"[TTSEngine] Deepgram speech error ({res.status_code}): {res.text}")
-        return None
+        selected_voice = getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
+
+    cache_key = f"{selected_voice}:{clean_text}"
+    if cache_key in _PREVIEW_MP3_CACHE:
+        _PREVIEW_MP3_CACHE.move_to_end(cache_key)
+        yield _PREVIEW_MP3_CACHE[cache_key]
+        return
+
+    communicate = edge_tts.Communicate(clean_text, selected_voice)
+    collected = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            data = chunk["data"]
+            collected.extend(data)
+            yield data
+    if collected:
+        _PREVIEW_MP3_CACHE[cache_key] = bytes(collected)
+        if len(_PREVIEW_MP3_CACHE) > MAX_PREVIEW_MP3_CACHE:
+            _PREVIEW_MP3_CACHE.popitem(last=False)
 
 
 def set_runtime_tts_engine(engine_name: str) -> str:
-    """Dynamically toggle between deepgram (testing/dev) and sarvam (production) at runtime."""
+    """Dynamically toggle between edge-tts (NeerjaNeural), sarvam, and elevenlabs at runtime."""
     normalized = engine_name.strip().lower()
-    if normalized in ("deepgram", "sarvam", "edge-tts", "elevenlabs"):
+    if normalized in ("sarvam", "edge-tts", "elevenlabs"):
         settings.TTS_ENGINE = normalized
         _AUDIO_CHUNK_CACHE.clear()
         if settings.REDIS_URL:
@@ -1248,10 +1262,28 @@ async def preview_voice_speech(
 ) -> bytes:
     """Generates speech specifically formatted for audio preview in browser."""
     clean_text = clean_text_for_speech(text) or "Hello! I am your AI conversational agent."
-    eng = (voice_engine or getattr(settings, "TTS_ENGINE", "sarvam")).lower().strip()
-    
-    # 1. Try Sarvam if requested or configured
-    if (eng == "sarvam" or not settings.DEEPGRAM_API_KEY) and getattr(settings, "SARVAM_API_KEY", None):
+    eng = (voice_engine or getattr(settings, "TTS_ENGINE", "edge-tts")).lower().strip()
+
+    # 0. Edge-TTS (Primary for dev & production: en-IN-NeerjaNeural)
+    if eng in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):
+        try:
+            has_devanagari = any('\u0900' <= ch <= '\u097F' for ch in clean_text)
+            if getattr(settings, "IS_PRODUCTION", False):
+                selected_voice = getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
+            elif voice_id and "Neural" in voice_id:
+                selected_voice = voice_id
+            elif has_devanagari:
+                selected_voice = getattr(settings, "EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
+            else:
+                selected_voice = getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
+            audio = await _generate_edge_tts_speech(clean_text, selected_voice)
+            if audio:
+                return audio
+        except Exception as e:
+            print(f"[TTS Preview] Edge-TTS error: {e}")
+
+    # 1. Try Sarvam if requested
+    if eng == "sarvam" and getattr(settings, "SARVAM_API_KEY", None):
         speaker = (voice_id or "ritu").replace("bulbul:", "").strip()
         try:
             audio = await _generate_sarvam_speech(clean_text, speaker=speaker, language_code=language or "hi-IN")
@@ -1259,19 +1291,9 @@ async def preview_voice_speech(
                 return audio
         except Exception as e:
             print(f"[TTS Preview] Sarvam error: {e}")
-            
-    # 2. Try Deepgram Aura
-    if settings.DEEPGRAM_API_KEY:
-        dg_model = voice_id if (voice_id and "aura" in voice_id) else "aura-asteria-en"
-        try:
-            audio = await _generate_deepgram_speech(clean_text, model=dg_model)
-            if audio:
-                return audio
-        except Exception as e:
-            print(f"[TTS Preview] Deepgram error: {e}")
 
-    # 3. Try ElevenLabs
-    if getattr(settings, "ELEVENLABS_API_KEY", None):
+    # 2. Try ElevenLabs
+    if eng == "elevenlabs" and getattr(settings, "ELEVENLABS_API_KEY", None):
         try:
             audio = await _generate_elevenlabs_speech(clean_text)
             if audio:
@@ -1279,16 +1301,15 @@ async def preview_voice_speech(
         except Exception as e:
             print(f"[TTS Preview] ElevenLabs error: {e}")
 
-    # 4. Try Edge-TTS
+    # 3. Fallback Edge-TTS (en-IN-NeerjaNeural)
     try:
-        selected_voice = "hi-IN-SwaraNeural" if (language and "hi" in language) else "en-IN-NeerjaNeural"
-        audio = await _generate_edge_tts_speech(clean_text, selected_voice)
+        audio = await _generate_edge_tts_speech(clean_text, getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural"))
         if audio:
             return audio
     except Exception as e:
-        print(f"[TTS Preview] Edge-TTS error: {e}")
+        print(f"[TTS Preview] Edge-TTS fallback error: {e}")
 
-    # 5. Return fallback silent WAV so client player never breaks
+    # 4. Return fallback silent WAV so client player never breaks
     return _generate_fallback_silence_wav()
 
 

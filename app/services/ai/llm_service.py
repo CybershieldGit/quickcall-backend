@@ -71,6 +71,22 @@ _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _SENTENCE_SPLIT = re.compile(r'(?<!\d)(?:[.!?]+|\n+)(?=\s)\s*')
 
 
+# Interjections and hesitation sounds the model sometimes adds ("Oh nice", "Hmm,", "Ah, okay"). Synthesised speech makes
+# them sound awkward, so they are removed from every spoken sentence as a safety net behind the prompt rule.
+_INTERJECTION = re.compile(
+    r"(^|(?<=[.!?\u0964]\s)|(?<=,\s))(?:o+h+|a+h+|h+m+|m+h+m+|m+m+|u+m+|u+h+|oho|wow|a+w+)\b(?:\s*[,.!?\u2026-]+)?\s*",
+    re.IGNORECASE,
+)
+
+
+def strip_interjections(text: str) -> str:
+    cleaned = _INTERJECTION.sub(r"\1", text).strip()
+    cleaned = re.sub(r"^[,.!?\s-]+", "", cleaned)
+    if cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned or text
+
+
 def _clean_spoken_delta(text: str) -> str:
     return text.replace('*', '').replace('"', '').replace('‑', '-').replace('—', ', ').replace('–', '-')
 
@@ -117,7 +133,9 @@ class _SpokenSentenceChunker:
                 self.pending = combined
                 continue
             self.pending = ""
-            out.append(combined)
+            combined = strip_interjections(combined)
+            if combined:
+                out.append(combined)
         return out
 
     def flush(self) -> List[str]:
@@ -125,6 +143,7 @@ class _SpokenSentenceChunker:
         combined = f"{self.pending} {rest}".strip() if self.pending else rest
         self.buffer = ""
         self.pending = ""
+        combined = strip_interjections(combined) if combined else combined
         return [combined] if combined else []
 
 
@@ -166,10 +185,12 @@ LANGUAGE_MANDATES = {
 # How a top human counselor sounds on the phone. Shared by every tenant prompt.
 HUMAN_CONVERSATION_STYLE = (
     "HOW YOU SPEAK (live phone call: sound like a real, engaged person):\n"
-    "1. First react in a few words to what the caller actually said (e.g. 'Oh nice, so you're just starting out.'), then answer. "
+    "1. First react in a few real words to what the caller actually said (e.g. 'Since you're just starting out, the developer track fits well.'), then answer. "
     "No stock openers ('Sure', 'Certainly', 'Absolutely', 'Great question'); never reuse an opener in a call.\n"
+    "   NEVER use interjections or hesitation sounds: no 'oh', 'ah', 'aah', 'hmm', 'mhm', 'um', 'uh', 'wow', 'aww'. "
+    "They sound awkward when synthesised. React with real words instead.\n"
     "2. Warm, upbeat and confident, like someone who enjoys the job. Never flat or robotic, never salesy.\n"
-    "3. Short natural sentences, contractions, simple words; an occasional 'So,' / 'Actually,' / 'Right,'.\n"
+    "3. Short natural sentences, contractions, simple words.\n"
     "4. Usually 2 short sentences (20-40 words) with one genuinely useful detail; up to 4 (~70 words) if they ask for detail. "
     "Never read out lists: pick the 2-3 points that matter for this caller.\n"
     "5. Be an advisor, not an FAQ: learn the caller's situation and goal one question at a time, tailor answers to it, "
@@ -655,7 +676,7 @@ def call_llm(session: Dict, user_query: str) -> str:
                         **_groq_model_kwargs(model_name, VOICE_MAX_TOKENS),
                     )
                     reply = _THINK_BLOCK.sub("", response.choices[0].message.content or "")
-                    reply = _clean_spoken_delta(reply).strip()
+                    reply = strip_interjections(_clean_spoken_delta(reply).strip())
                     if reply:
                         return reply
                 except Exception as e:

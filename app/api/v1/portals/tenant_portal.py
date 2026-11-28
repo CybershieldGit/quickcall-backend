@@ -7,6 +7,7 @@ Handles:
 - Assigned Virtual DIDs management
 - Custom tenant integration README documentation
 """
+import json
 import re
 import uuid
 from datetime import datetime
@@ -246,8 +247,10 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
     if "@" not in email or len(email) > 255:
         raise HTTPException(status_code=400, detail="A valid email address is required.")
     password = validate_new_password(req.password)
-    plan = req.plan if req.plan in ("starter", "growth", "enterprise") else "starter"
-    telephony_mode = req.telephony_mode if req.telephony_mode in ("master_pool", "byoc") else "master_pool"
+    # Public sign-ups always start on the trial plan; only an admin can move a client to a paid plan
+    # (previously anyone could self-assign "enterprise", i.e. every feature with no limits).
+    plan = "trial"
+    telephony_mode = "master_pool"  # own-carrier (BYOC) is a paid feature the admin enables later
 
     with sync_engine.connect() as conn:
         existing = conn.execute(
@@ -291,8 +294,9 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
 
         conn.execute(
             text("""
-                INSERT INTO tenants (tenant_id, business_name, email, password_hash, api_key, plan, telephony_mode, status)
-                VALUES (:tid, :name, :email, :pwd, :key, :plan, :mode, 'active')
+                INSERT INTO tenants (tenant_id, business_name, email, password_hash, api_key, plan, telephony_mode, status,
+                                     rate_per_min, wallet_balance)
+                VALUES (:tid, :name, :email, :pwd, :key, :plan, :mode, 'active', :rate, 0.0)
             """),
             {
                 "tid": tenant_id,
@@ -301,7 +305,10 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
                 "pwd": hash_password(password),
                 "key": api_key,
                 "plan": plan,
-                "mode": telephony_mode
+                "mode": telephony_mode,
+                # The model's defaults are Python-side only, so a raw INSERT left both NULL: the dashboard showed
+                # ₹500 while every call was refused for a ₹0 balance. Self sign-ups start empty until topped up.
+                "rate": settings.DEFAULT_DIRECT_RETAIL_RATE_PER_MIN,
             }
         )
 
@@ -437,6 +444,27 @@ tenant_guard = APIRouter(dependencies=[Depends(get_current_tenant_auth)])
 # -----------------------------------------------------------------------------
 # 2. Dual-PDF Ingestion (Slot 1: Overview, Slot 2: Product Catalog) & Website Ingestion
 # -----------------------------------------------------------------------------
+class EnhanceTenantPromptRequest(BaseModel):
+    prompt: str = ""
+    business_name: str = ""
+    agent_name: str = "Aanya"
+    role_title: str = "Customer Advisor"
+    language: str = "en-IN"
+
+
+@tenant_guard.post("/enhance-prompt")
+def tenant_enhance_prompt(req: EnhanceTenantPromptRequest, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
+    """Enhances a draft voice agent prompt for the authenticated tenant."""
+    from app.services.ai.prompt_enhancer import enhance_agent_prompt
+    return enhance_agent_prompt(
+        prompt=req.prompt,
+        business_name=req.business_name,
+        agent_name=req.agent_name,
+        role_title=req.role_title,
+        language=req.language,
+    )
+
+
 @tenant_guard.post("/upload-knowledge-pdf")
 def upload_knowledge_pdf(
     tenant_id: str = Form(...),
@@ -1030,7 +1058,7 @@ def get_tenant_details(tenant_id: str, auth: Dict[str, Any] = Depends(get_curren
             text("""
                 SELECT tenant_id, business_name, email, plan, telephony_mode, status, created_at,
                        COALESCE(rate_per_min, 5.0) as rate_per_min,
-                       COALESCE(wallet_balance, 500.0) as wallet_balance
+                       COALESCE(wallet_balance, 0.0) as wallet_balance
                 FROM tenants 
                 WHERE tenant_id = :tid
                 LIMIT 1
@@ -1320,6 +1348,56 @@ def unassign_virtual_number(req: UnassignNumberRequest, auth: Dict[str, Any] = D
 # -----------------------------------------------------------------------------
 # 4B. Multi-Agent & DID Routing Management (Department AI Agents)
 # -----------------------------------------------------------------------------
+def _ensure_default_agent(conn, tenant_id: str) -> None:
+    """
+    Tenants onboarded by an older admin flow got only a tenant_config (advisor name) and no agents row: calls worked
+    from the config, but the dashboard showed 0 agents. Create that default agent from the same config, so the
+    dashboard matches what callers already hear, and give it the tenant's unassigned numbers.
+    """
+    status = conn.execute(text("SELECT status FROM tenants WHERE tenant_id = :tid"), {"tid": tenant_id}).scalar()
+    if status != "active":
+        return
+    if conn.execute(text("SELECT 1 FROM agents WHERE tenant_id = :tid AND is_active = true LIMIT 1"), {"tid": tenant_id}).fetchone():
+        return
+    cfg_row = conn.execute(
+        text("SELECT persona, business_rules, escalation_number FROM tenant_config WHERE tenant_id = :tid AND is_active = true "
+             "ORDER BY version DESC LIMIT 1"),
+        {"tid": tenant_id},
+    ).fetchone()
+    if not cfg_row:
+        return
+    from app.services.voice_agent.agent import get_tenant_greeting
+    rules = cfg_row[1] if isinstance(cfg_row[1], dict) else (json.loads(cfg_row[1]) if cfg_row[1] else {})
+    name = str(rules.get("agent_name") or rules.get("advisor_name") or "Customer Advisor").strip()
+    name = name[:1].upper() + name[1:]
+    role = str(rules.get("role_title") or "Customer Advisor").strip()
+    try:
+        greeting = get_tenant_greeting(tenant_id)
+    except Exception:
+        greeting = f"Hello! This is {name}. How can I help you today?"
+    persona = (cfg_row[0] or "").strip() or f"You are '{name}', the {role}. Greet callers warmly and answer their questions accurately."
+    agent_id = f"ag_{uuid.uuid4().hex[:12]}"
+    conn.execute(
+        text("""
+            INSERT INTO agents (agent_id, tenant_id, name, role_title, persona, greeting, escalation_number, voice_id, language, is_default, is_active)
+            VALUES (:aid, :tid, :name, :role, :persona, :greeting, :esc, 'en-IN-NeerjaNeural', 'en-IN', true, true)
+        """),
+        {"aid": agent_id, "tid": tenant_id, "name": name, "role": role, "persona": persona, "greeting": greeting, "esc": cfg_row[2]},
+    )
+    conn.execute(
+        text("UPDATE tenant_phone_numbers SET assigned_agent_id = :aid WHERE tenant_id = :tid AND is_active = true AND assigned_agent_id IS NULL"),
+        {"aid": agent_id, "tid": tenant_id},
+    )
+    conn.commit()
+    try:
+        _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+        clear_agent_cache()
+        clear_did_cache()
+    except Exception:
+        pass
+    print(f"[Agents] Created missing default agent {agent_id} ('{name}') for tenant {tenant_id}")
+
+
 @tenant_guard.get("/{tenant_id}/agents")
 def get_tenant_agents(tenant_id: str, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
     if not verify_tenant_access(tenant_id, auth):
@@ -1331,6 +1409,8 @@ def get_tenant_agents(tenant_id: str, auth: Dict[str, Any] = Depends(get_current
             {"tid": tenant_id, "canon": tenant_canonical_alias(tenant_id)}
         ).fetchone()
         actual_tid = t_row[0] if t_row else tenant_id
+        if t_row:
+            _ensure_default_agent(conn, actual_tid)
 
         rows = conn.execute(
             text("""

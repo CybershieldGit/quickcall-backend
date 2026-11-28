@@ -207,9 +207,15 @@ def log_raw_operational_cost(conn, call_id: str, dur_sec: float, outcome_tag: st
         print(f"[Operational Cost Audit Error] {e}")
 
 
+def is_billable_call(call_id: str) -> bool:
+    """Web-simulator test sessions (sim_*) are logged like calls but never charged to the wallet."""
+    return not str(call_id or "").startswith("sim_")
+
+
 def log_call_end(call_id: str, outcome_tag: str, transferred: bool):
     def _do():
         now = datetime.utcnow()
+        claimed = False
         try:
             with sync_engine.connect() as conn:
                 # 1. Fetch start_time to compute duration accurately across both SQLite and PostgreSQL
@@ -237,9 +243,11 @@ def log_call_end(call_id: str, outcome_tag: str, transferred: bool):
                     """),
                     {"now": now, "dur": dur_sec, "tag": outcome_tag, "tr": transferred, "cid": call_id}
                 )
-                conn.commit()
+                # Not committed yet: the claim and the wallet charge commit together below, so a failure in
+                # between rolls both back instead of leaving an ended-but-never-billed call.
 
                 if claim.rowcount == 0:
+                    conn.rollback()
                     if transferred:
                         conn.execute(
                             text("UPDATE calls SET transferred = :tr, outcome_tag = :tag WHERE call_id = :cid"),
@@ -255,7 +263,9 @@ def log_call_end(call_id: str, outcome_tag: str, transferred: bool):
                     {"cid": call_id}
                 ).fetchone()
 
-                if existing_tx:
+                if not is_billable_call(call_id):
+                    print(f"💰 [Billing Settle] {call_id} is a simulator test session. Not charged.")
+                elif existing_tx:
                     print(f"💰 [Billing Settle] Call {call_id} already settled ({existing_tx[0]}). Skipping duplicate wallet deduction.")
                 else:
                     call_info = conn.execute(
@@ -277,11 +287,12 @@ def log_call_end(call_id: str, outcome_tag: str, transferred: bool):
                         wholesale_rate = float(call_info[4] or 3.00)
                         base_cost_rate = float(getattr(settings, "PLATFORM_BASE_COST_PER_MIN", 2.00))
 
-                        # Billable minutes (minimum 15s billable as 0.25 min, otherwise exact float)
-                        billable_mins = max(0.25, round(dur_sec / 60.0, 2)) if dur_sec > 5 else 0.0
+                        # Credits (1 credit = ₹1), charged per second at the client's rate; calls <= 5 s are free
+                        from app.services.tenant.credits import charge_for_call, record as record_credits
+                        client_charge = charge_for_call(dur_sec, rate_per_min)
+                        billable_mins = round(dur_sec / 60.0, 4) if client_charge > 0 else 0.0
 
-                        if billable_mins > 0:
-                            client_charge = round(billable_mins * rate_per_min, 2)
+                        if client_charge > 0:
 
                             if reseller_id:
                                 reseller_cost = round(billable_mins * wholesale_rate, 2)
@@ -310,6 +321,11 @@ def log_call_end(call_id: str, outcome_tag: str, transferred: bool):
                                     {"chg": client_charge, "tid": tenant_id}
                                 )
 
+                            # Credit history row for the client (balance may dip below zero on a running call)
+                            mm, ss = divmod(int(round(dur_sec)), 60)
+                            record_credits(conn, tenant_id, "call", -client_charge, call_id=call_id, actor="system",
+                                           note=f"Call {mm}m {ss:02d}s at {rate_per_min:g} credits/min")
+
                             # Insert billing transaction record
                             tx_id = f"tx_{uuid.uuid4().hex[:12]}"
                             conn.execute(text("""
@@ -326,13 +342,18 @@ def log_call_end(call_id: str, outcome_tag: str, transferred: bool):
                                 "cc": client_charge, "rc": reseller_cost, "rp": reseller_profit, "op": owner_profit,
                                 "now": now
                             })
-                            conn.commit()
                             print(f"💰 [Billing Settle] Call {call_id}: {dur_sec}s ({billable_mins}m) -> Client: ₹{client_charge} | Reseller Profit: ₹{reseller_profit} | Owner Net Profit: ₹{owner_profit}")
 
+                conn.commit()  # end_time claim + wallet charge + billing row, atomically
+                claimed = True
+
                 # 3. Log Pure Provider-Level Operational Cost & Character Usage Audit
-                log_raw_operational_cost(conn, call_id, dur_sec, outcome_tag)
+                if is_billable_call(call_id):
+                    log_raw_operational_cost(conn, call_id, dur_sec, outcome_tag)
         except Exception as e:
             print(f"[Call End DB/Billing Error] {e}")
+        if not claimed:
+            return
         try:
             # Exactly one summary per call: only the log_call_end that wins the end_time claim gets here.
             # Uses the in-memory conversation (DB transcript writes may still be queued) and the call's real tenant.
