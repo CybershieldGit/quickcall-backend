@@ -186,10 +186,20 @@ async def warmup_fillers():
         return
 
     global FILLER_AUDIO_CACHE
+    from app.services.ai import tts_engine as tts
+    TTS_PATIENT = tts.TTS_PATIENT
 
     async def _warm_one(text: str):
+        # Cached fillers must be in the call's own voice, so wait for a Cartesia slot rather than use Edge
+        TTS_PATIENT.set(True)  # each gather() task has its own context copy
         try:
-            pcm = await synthesize_pcm(text, target_sample_rate=8000)
+            key = f"filler|{tts._tts_cache_key(text, 8000)}"
+            pcm = tts.load_static_clip(key)
+            if not pcm:
+                tts._SARVAM_SPOKE.set({})
+                pcm = await synthesize_pcm(text, target_sample_rate=8000)
+                if pcm and tts._SARVAM_SPOKE.get().get("ok"):
+                    tts.save_static_clip(key, pcm)
             if pcm:
                 FILLER_AUDIO_CACHE[text] = list(chunk_pcm_audio(pcm, chunk_size=640))
         except Exception as e:
@@ -353,6 +363,8 @@ def _warm_voice_fillers_soon(voice_id: str) -> None:
     _WARMING_VOICES.add(voice_id)
 
     async def run():
+        from app.services.ai.tts_engine import TTS_PATIENT
+        TTS_PATIENT.set(True)  # this background task has its own context
         try:
             await warm_fillers_for_voice(voice_id)
         finally:

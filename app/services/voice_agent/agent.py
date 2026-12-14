@@ -173,6 +173,15 @@ def detect_language_switch_intent(user_text: str, tenant_id: str = "", config: O
             return f"Of course, let's continue in English. What would you like to know about {topic}?"
         return f"Haan ji, bilkul! Hindi mein baat karte hain. Bataiye, {topic} ke baare mein kya jaanna hai?"
 
+    # Other languages: "Tamil please", "Telugu mein baat karo"; and English/Hindi asked for in another script
+    from app.services.ai import languages as _langs
+    other = _langs.requested_language(user_text)
+    if other:
+        return other, _langs.CONFIRMATIONS[other]
+    core = _langs.native_core_request(user_text)
+    if core:
+        return core, _confirm(core)
+
     for lang, markers in INDIC_SCRIPTS.items():
         if any(m in clean for m in markers):
             return lang, _confirm(lang)
@@ -460,7 +469,8 @@ class VoiceAgent:
         if switch_choice and len(re.findall(r"[\w']+", user_clean)) <= 3:
             chosen_lang, switch_reply = switch_choice
             session["language"] = chosen_lang
-            session["state"] = "MAIN_LOOP"
+            if state != "LEAD_CAPTURE":
+                session["state"] = "MAIN_LOOP"
             save_session(self.call_id, session)
             self._log_agent(switch_reply)
             return {"response": switch_reply, "is_final": False, "state": "MAIN_LOOP", "escalate": False}
@@ -471,9 +481,11 @@ class VoiceAgent:
             from app.services.ai.tts_engine import _detect_sarvam_language
             neutral_tokens = {"hello", "hi", "hey", "ok", "okay", "yes", "yeah", "yep", "hmm", "haan", "accha", "ji"}
             user_tokens = user_clean.lower().strip().split()
-            if not (len(user_tokens) == 1 and user_tokens[0] in neutral_tokens):
-                detected_caller_lang = _detect_sarvam_language(user_clean)
-                if detected_caller_lang in ("en-IN", "hi-IN"):
+            giving_details = state == "LEAD_CAPTURE" and session.get("lead_step") in ("name", "phone")
+            if not giving_details and not (len(user_tokens) == 1 and user_tokens[0] in neutral_tokens):
+                from app.services.ai.languages import caller_language
+                detected_caller_lang = caller_language(_detect_sarvam_language(user_clean), session.get("language"))
+                if detected_caller_lang:
                     session["language"] = detected_caller_lang
                     save_session(self.call_id, session)
 
@@ -515,7 +527,8 @@ class VoiceAgent:
             farewell = get_tenant_farewell_reply(self.tenant_id, self.config, curr_lang)
             session["state"] = "COMPLETED"
             self._log_agent(farewell)
-            log_call_end(self.call_id, "completed_graceful_exit", False)
+            self.save_pending_lead()
+            log_call_end(self.call_id, self._end_outcome("completed_graceful_exit"), False)
             return {"response": farewell, "is_final": True, "state": "COMPLETED"}
 
         # Counter off-topic, trash, or trolling questions
@@ -573,14 +586,17 @@ class VoiceAgent:
             return self._main_loop_response(user_clean)
 
         elif state == "ESCALATION_ATTEMPT":
-            session["state"] = "LEAD_CAPTURE"
-            session["lead_step"] = "name"
+            self._begin_lead_capture()
             agent_text = "I'm sorry, it looks like our counselors are all on other calls right now. Can I take your name so they can call you back first?"
             self._log_agent(agent_text)
             return {"response": agent_text, "is_final": False, "state": "LEAD_CAPTURE"}
 
         elif state == "LEAD_CAPTURE":
-            return self._handle_lead_capture(user_clean)
+            res = self._handle_lead_capture(user_clean)
+            if res.get("answer_first"):
+                res["response"] = f"{call_llm(session, user_clean, reserve_chars=len(res['response']))} {res['response']}".strip()
+            self._log_agent(res["response"])
+            return res
 
         else:  # COMPLETED
             b_name = self.config.get("business_name") or "our team"
@@ -590,7 +606,8 @@ class VoiceAgent:
         """Answer caller query directly from knowledge base via LLM."""
         agent_text = call_llm(self.session, user_query)
         from app.core.tts_engine import _detect_sarvam_language
-        detected_lang = _detect_sarvam_language(agent_text)
+        from app.services.ai.languages import caller_language
+        detected_lang = caller_language(_detect_sarvam_language(agent_text), self.session.get("language"))
         if detected_lang:
             self.session["language"] = detected_lang
         self._log_agent(agent_text)
@@ -598,7 +615,8 @@ class VoiceAgent:
         if is_farewell:
             self.session["state"] = "COMPLETED"
             save_session(self.call_id, self.session)
-            log_call_end(self.call_id, "completed_graceful_exit", False)
+            self.save_pending_lead()
+            log_call_end(self.call_id, self._end_outcome("completed_graceful_exit"), False)
             return {"response": agent_text, "is_final": True, "state": "COMPLETED", "escalate": False}
         return {"response": agent_text, "is_final": False, "state": "MAIN_LOOP", "escalate": False}
 
@@ -628,7 +646,8 @@ class VoiceAgent:
         if switch_choice:
             chosen_lang, switch_reply = switch_choice
             session["language"] = chosen_lang
-            session["state"] = "MAIN_LOOP"
+            if state != "LEAD_CAPTURE":
+                session["state"] = "MAIN_LOOP"
             save_session(self.call_id, session)
             # Bare request ("Hindi please"): confirm. A fuller one ("can you explain that in Hindi?") goes to the
             # LLM in the new language, so the agent actually re-explains instead of asking "what do you want to know?".
@@ -641,9 +660,11 @@ class VoiceAgent:
             from app.services.ai.tts_engine import _detect_sarvam_language
             neutral_tokens = {"hello", "hi", "hey", "ok", "okay", "yes", "yeah", "yep", "hmm", "haan", "accha", "ji"}
             user_tokens = user_clean.lower().strip().split()
-            if not (len(user_tokens) == 1 and user_tokens[0] in neutral_tokens):
-                detected_caller_lang = _detect_sarvam_language(user_clean)
-                if detected_caller_lang in ("en-IN", "hi-IN"):
+            giving_details = state == "LEAD_CAPTURE" and session.get("lead_step") in ("name", "phone")
+            if not giving_details and not (len(user_tokens) == 1 and user_tokens[0] in neutral_tokens):
+                from app.services.ai.languages import caller_language
+                detected_caller_lang = caller_language(_detect_sarvam_language(user_clean), session.get("language"))
+                if detected_caller_lang:
                     session["language"] = detected_caller_lang
                     save_session(self.call_id, session)
 
@@ -697,7 +718,8 @@ class VoiceAgent:
             farewell = get_tenant_farewell_reply(self.tenant_id, self.config, curr_lang)
             session["state"] = "COMPLETED"
             self._log_agent(farewell)
-            log_call_end(self.call_id, "completed_graceful_exit", False)
+            self.save_pending_lead()
+            log_call_end(self.call_id, self._end_outcome("completed_graceful_exit"), False)
             yield (farewell, True, "COMPLETED", False, "")
             return
 
@@ -738,8 +760,7 @@ class VoiceAgent:
 
         if (escalation or repeated_confusion) and not self._transfer_allowed():
             # Plan doesn't include live transfer: take details for a callback instead of promising a transfer
-            session["state"] = "LEAD_CAPTURE"
-            session["lead_step"] = "name"
+            self._begin_lead_capture()
             session["escalation_attempted"] = True
             save_session(self.call_id, session)
             reply = ("I can't put the call through right now, but I'll have someone from our team call you back shortly. "
@@ -777,7 +798,8 @@ class VoiceAgent:
             if settings.ENABLE_SEMANTIC_ANSWER_CACHE:
                 cached_res = await search_semantic_cache(self.tenant_id, user_clean)
             if cached_res and cached_res.get("sentences"):
-                cached_sents = list(cached_res["sentences"])
+                from app.services.ai.llm_service import cap_spoken_sentences
+                cached_sents = cap_spoken_sentences(list(cached_res["sentences"]))
                 if has_filler and cached_sents:
                     cached_sents[0] = strip_duplicate_filler(cached_sents[0])
                 is_farewell = False
@@ -789,7 +811,8 @@ class VoiceAgent:
                 if is_farewell:
                     session["state"] = "COMPLETED"
                     save_session(self.call_id, session)
-                    log_call_end(self.call_id, "completed_graceful_exit", False)
+                    self.save_pending_lead()
+                    log_call_end(self.call_id, self._end_outcome("completed_graceful_exit"), False)
                 return
 
             # 2. Cache Miss: Stream from Groq LLM
@@ -813,7 +836,8 @@ class VoiceAgent:
                     if is_farewell:
                         session["state"] = "COMPLETED"
                         save_session(self.call_id, session)
-                        log_call_end(self.call_id, "completed_graceful_exit", False)
+                        self.save_pending_lead()
+                        log_call_end(self.call_id, self._end_outcome("completed_graceful_exit"), False)
                         self._log_agent(clean_s)
                         yield (clean_s, True, "COMPLETED", False, "")
                         break
@@ -873,7 +897,8 @@ class VoiceAgent:
             if sentences:
                 combined = " ".join(sentences).strip()
                 from app.core.tts_engine import _detect_sarvam_language
-                detected_lang = _detect_sarvam_language(combined)
+                from app.services.ai.languages import caller_language
+                detected_lang = caller_language(_detect_sarvam_language(combined), self.session.get("language"))
                 if detected_lang:
                     self.session["language"] = detected_lang
                     save_session(self.call_id, self.session)
@@ -885,8 +910,7 @@ class VoiceAgent:
             return
 
         elif state == "ESCALATION_ATTEMPT":
-            session["state"] = "LEAD_CAPTURE"
-            session["lead_step"] = "name"
+            self._begin_lead_capture()
             save_session(self.call_id, session)
             if curr_lang.startswith("en"):
                 agent_text = "I'm sorry, it looks like our counselors are all on other calls right now. Can I take your name so they can call you back first?"
@@ -898,7 +922,39 @@ class VoiceAgent:
 
         elif state == "LEAD_CAPTURE":
             res = self._handle_lead_capture(user_clean)
-            yield (res["response"], res.get("is_final", False), res.get("state", "LEAD_CAPTURE"), False, "")
+            spoken = []
+            if res["answer_first"]:
+                # The caller asked something instead of giving the detail: answer it, then ask again. The answer's own
+                # closing question is dropped, so the caller isn't asked two things at once.
+                from app.core.fillers import strip_duplicate_filler
+                held = None
+                try:
+                    async for sentence in call_llm_stream(session, user_clean, reserve_chars=len(res["response"])):
+                        if has_filler and not spoken and held is None:
+                            sentence = strip_duplicate_filler(sentence)
+                        sentence = sentence.strip()
+                        if not sentence:
+                            continue
+                        if held:
+                            spoken.append(held)
+                            yield (held, False, res["state"], False, "")
+                            held = None
+                        if sentence.endswith("?") and res["response"]:
+                            held = sentence
+                            continue
+                        spoken.append(sentence)
+                        yield (sentence, False, res["state"], False, "")
+                except Exception as e:
+                    print(f"[VoiceAgent] Answer during lead capture failed: {e}")
+                if not spoken and (held or not res["response"]):
+                    line = held or ("Sorry, could you say that once more?" if curr_lang.startswith("en") else
+                                    "Sorry, ek baar phir bolenge?")
+                    spoken.append(line)
+                    yield (line, False, res["state"], False, "")
+            if res["response"]:
+                spoken.append(res["response"])
+                yield (res["response"], False, res["state"], False, "")
+            self._log_agent(" ".join(spoken))
             return
 
         else:
@@ -1038,7 +1094,8 @@ class VoiceAgent:
             farewell = get_tenant_farewell_reply(self.tenant_id, self.config, curr_lang)
             session["state"] = "COMPLETED"
             save_session(self.call_id, session)
-            log_call_end(self.call_id, "completed_graceful_exit", False)
+            self.save_pending_lead()
+            log_call_end(self.call_id, self._end_outcome("completed_graceful_exit"), False)
             return {"response": farewell, "is_final": True, "state": "COMPLETED"}
 
         # Check if caller declines the brochure or wants to exit
@@ -1422,59 +1479,47 @@ class VoiceAgent:
 
         return None
 
-    def _handle_lead_capture(self, user_speech: str) -> Dict[str, Any]:
+    def _begin_lead_capture(self):
         session = self.session
-        step = session["lead_step"]
-        b_name = self.config.get("business_name") or "our team"
-        curr_lang = session.get("language", "en-IN")
-        is_en = curr_lang.startswith("en")
+        session["state"] = "LEAD_CAPTURE"
+        session["lead_step"] = "name"
+        session["lead_pending"] = True
+        for key in ("lead_attempts", "lead_detours", "lead_phone_partial", "lead_other_number", "lead_saved"):
+            session.pop(key, None)
 
-        if step == "name":
-            session["lead_name"] = user_speech
-            session["lead_step"] = "phone"
-            save_session(self.call_id, session)
-            agent_text = f"Thanks, {user_speech}! What's the best number to reach you on?" if is_en else f"Thank you, {user_speech}! Aapko kis number par call karein?"
-            self._log_agent(agent_text)
-            return {"response": agent_text, "is_final": False, "state": "LEAD_CAPTURE"}
+    def _handle_lead_capture(self, user_speech: str) -> Dict[str, Any]:
+        """One caller turn while taking callback details. See lead_capture.next_turn for the rules."""
+        from app.services.ai.llm_service import _fix_reply
+        from app.services.voice_agent import lead_capture
+        session = self.session
+        turn = lead_capture.next_turn(session, user_speech, session.get("language", "en-IN").startswith("en"))
+        if turn["done"]:
+            self.save_pending_lead()
+            session["transfer_requested"] = False  # the transfer didn't happen; don't report the call as transferred
+            session["state"] = "MAIN_LOOP"  # the caller may have more to ask; they end the call, not the form
+        save_session(self.call_id, session)
+        return {"response": _fix_reply(turn["say"], session) if turn["say"] else "", "answer_first": turn["answer_first"],
+                "is_final": False, "state": session["state"]}
 
-        elif step == "phone":
-            session["lead_phone"] = user_speech
-            session["lead_step"] = "reason"
-            save_session(self.call_id, session)
-            agent_text = "Got it. And so the counselor comes prepared, what would you like to discuss, fees, batches, or something else?" if is_en else "Theek hai. Aur counselor se kis baare mein baat karni hai, fees, batches ya placement?"
-            self._log_agent(agent_text)
-            return {"response": agent_text, "is_final": False, "state": "LEAD_CAPTURE"}
+    def save_pending_lead(self):
+        """Saves the callback request once, with whatever the caller gave. Also called when they hang up halfway."""
+        session = self.session
+        if not session.get("lead_pending"):
+            return
+        session["lead_pending"] = False
+        from app.services.voice_agent.lead_capture import caller_line
+        session["lead_saved"] = True
+        phone = session.get("lead_phone")
+        log_lead(
+            tenant_id=self.tenant_id,
+            call_id=self.call_id,
+            name=session.get("lead_name") or "Unknown",
+            phone=phone if phone and phone != "unknown" else (caller_line(session) or "Unknown"),
+            reason=session.get("lead_reason") or "Callback requested: counselor was not available",
+        )
 
-        elif step == "reason":
-            session["lead_reason"] = user_speech
-            session["state"] = "COMPLETED"
-            session["lead_step"] = "done"
-            save_session(self.call_id, session)
-
-            log_lead(
-                tenant_id=self.tenant_id,
-                call_id=self.call_id,
-                name=session["lead_name"] or "Unknown",
-                phone=session["lead_phone"] or "Unknown",
-                reason=user_speech
-            )
-            log_call_end(self.call_id, "escalation_failed_lead_captured", False)
-
-            if is_en:
-                agent_text = (
-                    f"Perfect, {session.get('lead_name', 'there')}, I've noted everything. "
-                    f"Our counselor will call you back very soon. Thanks so much for calling {b_name}, take care, bye!"
-                )
-            else:
-                agent_text = (
-                    f"Perfect, {session.get('lead_name', '')}, maine sab note kar liya hai. "
-                    f"Hamare counselor aapko jaldi call karenge. Call karne ke liye thank you, take care, bye!"
-                )
-            self._log_agent(agent_text)
-            return {"response": agent_text, "is_final": True, "state": "COMPLETED"}
-
-        farewell_msg = "Thank you, take care, bye!"
-        return {"response": farewell_msg, "is_final": True, "state": "COMPLETED"}
+    def _end_outcome(self, default: str) -> str:
+        return "escalation_failed_lead_captured" if self.session.get("lead_saved") else default
 
     def mark_transferred(self):
         """Call this when live Exotel transfer succeeds."""

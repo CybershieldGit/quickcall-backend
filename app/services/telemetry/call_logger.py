@@ -60,151 +60,31 @@ def log_call_start(call_id: str, tenant_id: str, caller_number: str, agent_id: O
 
 
 def log_raw_operational_cost(conn, call_id: str, dur_sec: float, outcome_tag: str):
-    """
-    Computes and logs the exact provider-level raw operational cost of the call in real time.
-    Tracks:
-    - Carrier Airtime: ₹0.00/min (RP Digital unlimited free inbound/outbound airtime plan)
-    - TTS Characters used & Cost:
-        * Edge-TTS: ₹0.00 (100% Free)
-        * Sarvam AI bulbul:v3: ₹30 per 10k chars (₹0.0030/char)
-        * Deepgram Aura: $0.030 per 1k chars (~₹0.0026/char)
-    - STT Audio Seconds & Cost:
-        * Sarvam AI saaras:v3: ₹30/hr = ₹0.50/min audio (₹0.00833/sec)
-        * Deepgram Nova-2: $0.0043/min ≈ ₹0.37/min audio (₹0.0062/sec)
-    - LLM Token Usage & Cost (Groq Llama-3.3-70b / Qwen):
-        * $0.59/1M prompt tokens (₹0.000051/token), $0.79/1M completion (₹0.000068/token)
-    """
+    """Works out what the call cost us (Groq + Sarvam, see call_cost.py), prints it and keeps it in call_costs.
+    Internal figures: never written to executive_notes or any other field clients can see."""
     try:
         from app.core.session_store import get_session
+        from app.services.telemetry import call_cost
         sess = get_session(call_id) or {}
-        
-        # 1. Fetch transcripts to compute ground-truth speech statistics
-        transcripts = conn.execute(
-            text("SELECT speaker, text FROM call_transcripts WHERE call_id = :cid ORDER BY turn_index"),
-            {"cid": call_id}
-        ).fetchall()
-
-        agent_texts = [t[1] for t in transcripts if t[0] == 'agent']
-        caller_texts = [t[1] for t in transcripts if t[0] == 'caller']
-
-        # Character count: take session tracked count if available, else sum from transcripts
-        db_tts_chars = sum(len(t) for t in agent_texts)
-        session_tts_chars = int(sess.get("tts_characters") or 0)
-        session_billable_chars = int(sess.get("tts_billable_characters") or 0)
-        session_cached_chars = int(sess.get("tts_cached_characters") or 0)
-
-        tts_chars = max(db_tts_chars, session_tts_chars)
-        # Use billable characters for billing calculations (RAM cache hits are ₹0.00)
-        if session_cached_chars > 0:
-            billable_tts_chars = max(0, tts_chars - session_cached_chars)
-        elif session_billable_chars > 0:
-            billable_tts_chars = session_billable_chars
-        else:
-            billable_tts_chars = tts_chars
-
-        caller_chars = sum(len(t) for t in caller_texts)
-        agent_words = sum(len(t.split()) for t in agent_texts)
-        caller_words = sum(len(t.split()) for t in caller_texts)
-
-        # 2. TTS Operational Cost (Dynamically based on active TTS engine)
-        tts_engine = getattr(settings, "TTS_ENGINE", "sarvam").lower()
-        if tts_engine in ("edge-tts", "edgetts", "microsoft"):
-            tts_cost = 0.0
-            tts_desc = "Microsoft Edge-TTS Neural (Free ₹0.00)"
-        elif tts_engine == "deepgram":
-            tts_cost = billable_tts_chars * 0.0026
-            tts_desc = "Deepgram Aura ($0.030/1k chars)"
-        else:
-            # Sarvam AI bulbul:v3 list price: ₹30 per 10,000 characters (₹0.0030/char) on billable characters
-            tts_cost = billable_tts_chars * 0.0030
-            tts_desc = "Sarvam AI bulbul:v3 (₹30/10k chars)"
-
-        # 3. STT Operational Cost (Dynamically based on active STT engine)
-        stt_engine = getattr(settings, "STT_ENGINE", "sarvam").lower()
-        session_stt_sec = float(sess.get("stt_audio_seconds") or 0.0)
-        if session_stt_sec > 0:
-            stt_seconds = session_stt_sec
-        else:
-            stt_seconds = min(dur_sec * 0.5, max(len(caller_texts) * 3.5, caller_words * 0.45))
-        
-        if stt_engine == "deepgram":
-            stt_cost = (stt_seconds / 60.0) * 0.372
-            stt_desc = "Deepgram Nova-2 ($0.0043/min)"
-        else:
-            # Sarvam AI saaras:v3 rate: ₹30/hour of audio = ₹0.50/min audio
-            stt_cost = (stt_seconds / 60.0) * 0.50
-            stt_desc = "Sarvam AI saaras:v3 (₹30/hr = ₹0.50/min)"
-
-        # 4. LLM Operational Cost (Groq Llama-3.3-70b: $0.59/1M prompt, $0.79/1M completion @ 86.5 INR/USD)
-        in_tokens = int(len(caller_texts) * 450 + sum(len(t.split()) for t in caller_texts) * 1.3)
-        out_tokens = int(agent_words * 1.3)
-        llm_cost = (in_tokens * 0.000051) + (out_tokens * 0.000068)
-
-        # 5. Carrier Airtime Wholesale Cost
-        # RP Digital SIP: flat fee with unlimited free airtime
-        # Exotel: ₹0.00 if BYOC (direct client account), ₹0.50/min if master pool
-        if str(call_id).startswith("sip_"):
-            trunk_cost = 0.0
-            trunk_desc = "RP Digital SIP (Unlimited Free Airtime - ₹0.00/min)"
-        else:
-            # Exotel telephony
-            t_mode = sess.get("telephony_mode", "master_pool")
-            if t_mode == "byoc":
-                trunk_cost = 0.0
-                trunk_desc = "Exotel BYOC (Direct Tenant Billing - ₹0.00/min)"
-            else:
-                trunk_cost = (dur_sec / 60.0) * 0.50
-                trunk_desc = "Exotel Master Pool Carrier (₹0.50/min)"
-
-        total_op_cost = tts_cost + stt_cost + llm_cost + trunk_cost
-        dur_mins = round(dur_sec / 60.0, 2)
-        cost_per_min = round(total_op_cost / (dur_sec / 60.0), 2) if dur_sec > 0 else total_op_cost
-
-        if cost_per_min < 1.20:
-            budget_status = f"🟢 ULTRA-ECONOMICAL (₹{cost_per_min:.2f} / min < ₹1.20)"
-        elif cost_per_min <= 1.70:
-            budget_status = f"✅ TARGET QUALITY SWEET SPOT (₹{cost_per_min:.2f} / min, balanced cost & counselor depth)"
-        elif cost_per_min <= 1.80:
-            budget_status = f"🟡 APPROACHING TARGET CEILING (₹{cost_per_min:.2f} / min <= ₹1.80)"
-        elif cost_per_min <= 2.00:
-            budget_status = f"⚠️ BUFFER ZONE (₹{cost_per_min:.2f} / min, within ₹0.20 safety buffer)"
-        else:
-            budget_status = f"❌ EXCEEDED (₹{cost_per_min:.2f} / min > ₹2.00 cap)"
-
-        audit_log = f"""
-================================================================================
-📊 [CALL OPERATIONAL USAGE & RAW COST AUDIT]
-   Call ID: {call_id}
-   Duration: {dur_sec:.1f}s ({dur_mins:.2f} mins) | Outcome: {outcome_tag}
-   -----------------------------------------------------------------------------
-   🔤 Character Usage (TTS):       {tts_chars:,} characters ({billable_tts_chars:,} billable / {session_cached_chars:,} RAM cached, {agent_words} words across {len(agent_texts)} turns)
-   🎙️ Caller Audio (STT):          {stt_seconds:.1f}s audio ({caller_chars:,} chars across {len(caller_texts)} turns)
-   🤖 Groq LLM Token Usage:        {in_tokens + out_tokens:,} tokens ({in_tokens} prompt / {out_tokens} completion)
-   -----------------------------------------------------------------------------
-   💵 Pure Operational Cost Breakdown (Actual Provider Rates - 0% Markup):
-      • TTS ({tts_desc}):               ₹{tts_cost:.4f}
-      • STT ({stt_desc}):               ₹{stt_cost:.4f}  ({stt_seconds:.1f}s audio)
-      • LLM (Groq Llama/Qwen):          ₹{llm_cost:.4f}  ({in_tokens + out_tokens:,} tokens)
-      • Carrier Airtime ({trunk_desc}): ₹{trunk_cost:.4f}
-   -----------------------------------------------------------------------------
-   💰 TOTAL PURE OPERATIONAL COST:      ₹{total_op_cost:.4f} (approx ₹{total_op_cost:.2f})
-   ⏱️ COST PER MINUTE RUN-RATE:         ₹{cost_per_min:.2f} / min | {budget_status}
-================================================================================
-"""
-        print(audit_log)
-
-        # Persist cost summary into executive_notes
-        conn.execute(
-            text("""
-                UPDATE calls 
-                SET executive_notes = COALESCE(executive_notes, '') || :audit
-                WHERE call_id = :cid
-            """),
-            {"audit": f"\n[Cost Audit] TTS Chars: {tts_chars:,} | Pure Op Cost: ₹{total_op_cost:.4f}", "cid": call_id}
-        )
+        rows = conn.execute(text("SELECT speaker, text FROM call_transcripts WHERE call_id = :cid"), {"cid": call_id}).fetchall()
+        agent_chars = sum(len(t or "") for sp, t in rows if sp == "agent")
+        caller = [t or "" for sp, t in rows if sp == "caller"]
+        c = call_cost.compute(sess, dur_sec, agent_chars, sum(map(len, caller)), len(caller),
+                              call_cost.voice_engine_for(sess), getattr(settings, "STT_ENGINE", "sarvam").lower())
+        print(f"📊 [Call cost] {call_id} | {dur_sec:.0f}s | voice ₹{c['tts']:.2f} ({c['tts_billed_chars']:,} billed chars, "
+              f"{c['voice_engine']}) + speech-to-text ₹{c['stt']:.2f} ({c['stt_seconds']:.0f}s) + Groq ₹{c['groq']:.2f} "
+              f"({c['llm_tokens']:,} tokens) = ₹{c['total']:.2f} | ₹{c['per_min']:.2f}/min, {call_cost.verdict(c['per_min'])}")
+        conn.execute(text("""
+            INSERT INTO call_costs (call_id, tenant_id, duration_seconds, tts_cost, stt_cost, groq_cost, total_cost,
+                                    tts_billed_chars, stt_seconds, llm_tokens, voice_engine, created_at)
+            SELECT :cid, :tid, :d, :tts, :stt, :groq, :total, :ch, :ss, :tok, :eng, :now
+            WHERE NOT EXISTS (SELECT 1 FROM call_costs WHERE call_id = :cid)
+        """), {"cid": call_id, "tid": sess.get("tenant_id"), "d": dur_sec, "tts": c["tts"], "stt": c["stt"], "groq": c["groq"],
+               "total": c["total"], "ch": c["tts_billed_chars"], "ss": c["stt_seconds"], "tok": c["llm_tokens"],
+               "eng": c["voice_engine"], "now": datetime.utcnow()})
         conn.commit()
     except Exception as e:
-        print(f"[Operational Cost Audit Error] {e}")
+        print(f"[Call cost] not recorded for {call_id}: {e}")
 
 
 def is_billable_call(call_id: str) -> bool:

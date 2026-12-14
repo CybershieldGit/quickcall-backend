@@ -67,6 +67,7 @@ def test_self_signup_is_trial_with_empty_wallet_even_if_enterprise_requested(tmp
             conn.execute(text(stmt))
     plans = []
     monkeypatch.setattr(tenant_portal, "sync_engine", engine)
+    monkeypatch.setattr(tenant_portal, "read_engine", engine)
     monkeypatch.setattr(tenant_portal.ent, "assign_plan_for_new_tenant", lambda tid, plan, **kw: plans.append(plan))
 
     r = client.post("/api/v1/tenant/register", json={
@@ -94,6 +95,7 @@ def test_reseller_cannot_queue_crm_calls_for_a_tenant_it_does_not_own(tmp_path, 
         conn.execute(text("CREATE TABLE tenants (tenant_id TEXT PRIMARY KEY, reseller_id TEXT)"))
         conn.execute(text("INSERT INTO tenants VALUES ('someone_elses_client', 'res_other')"))
     monkeypatch.setattr(auth_module, "sync_engine", engine)
+    monkeypatch.setattr(auth_module, "read_engine", engine)
     monkeypatch.setattr(crm_router.crm, "verify_webhook_token", lambda tid, tok: False)
     queued = []
     monkeypatch.setattr(crm_router.crm, "enqueue_lead", lambda *a, **kw: queued.append(a))
@@ -118,9 +120,10 @@ def test_preview_tts_caps_text_and_rate_limits(monkeypatch):
     long = client.get("/api/sim/preview-tts", params={"text": "x" * 301})
     assert long.status_code == 400 and calls == []
 
-    codes = [client.get("/api/sim/preview-tts", params={"text": "Hello"}).status_code for _ in range(21)]
-    assert codes[:20] == [200] * 20
-    assert codes[20] == 429
+    limit = 20 if settings.IS_PRODUCTION else 120  # the endpoint's per-IP limit for this environment
+    codes = [client.get("/api/sim/preview-tts", params={"text": "Hello"}).status_code for _ in range(limit + 1)]
+    assert codes[:limit] == [200] * limit
+    assert codes[limit] == 429
 
 
 # --------------------------------------------------------------------------- 5 & 8. Billing
@@ -134,6 +137,8 @@ _BILLING_SCHEMA = [
                            duration_seconds REAL, billable_minutes REAL, rate_per_min REAL, wholesale_rate_per_min REAL,
                            client_charged REAL, reseller_cost REAL, reseller_profit REAL, owner_net_profit REAL,
                            notes TEXT, timestamp TIMESTAMP)""",
+    """CREATE TABLE credit_transactions (txn_id TEXT PRIMARY KEY, tenant_id TEXT, kind TEXT, credits REAL, balance_after REAL,
+                           call_id TEXT, reference TEXT, note TEXT, actor TEXT, created_at TIMESTAMP)""",
 ]
 
 

@@ -27,7 +27,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.core.auth import get_current_tenant_auth, get_optional_tenant_auth, resolve_tenant_scope, verify_tenant_access
 from app.core.rate_limit import enforce_rate_limit
-from app.services.integrations import crm
+from app.services.integrations import crm, connectors
 from app.services.tenant import entitlements as ent
 
 router = APIRouter(prefix="/api/v1/crm", tags=["CRM Integration"])
@@ -70,6 +70,7 @@ async def crm_webhook(
     token: Optional[str] = Query(None, description="CRM webhook secret (or send X-QwickCall-Token header)"),
     agent_id: Optional[str] = Query(None),
     delay_minutes: int = Query(0, ge=0, le=7 * 24 * 60),
+    crm_key: Optional[str] = Query(None, alias="crm", description="Which CRM sends this (zoho, leadsquared, ...): picks its field preset"),
     x_qwickcall_token: Optional[str] = Header(None, alias="X-QwickCall-Token"),
     auth: Optional[Dict[str, Any]] = Depends(get_optional_tenant_auth),
 ):
@@ -88,9 +89,13 @@ async def crm_webhook(
         raise HTTPException(status_code=403, detail="CRM integration is disabled for this account.")
 
     payload = await _read_payload(request)
+    source = crm_key if crm_key in connectors.CATALOG_BY_KEY else None
     results = []
     for item in _leads_from_payload(payload):
-        lead = crm.extract_lead(item, cfg.get("field_mapping") or {})
+        item = await asyncio.to_thread(connectors.enrich, tid, source, item, cfg)
+        lead = crm.extract_lead(item, connectors.mapping_for(source, item, cfg.get("field_mapping") or {}))
+        if source:
+            lead["source_crm"] = source
         if not lead.get("phone"):
             results.append({"status": "rejected", "error": "No valid phone number found in the lead payload. "
                             "Set field_mapping.phone in CRM settings if your CRM uses an unusual field."})
@@ -147,6 +152,74 @@ class CrmSettingsUpdate(BaseModel):
     retry_minutes: Optional[int] = None
     max_concurrent_calls: Optional[int] = None
     agent_id: Optional[str] = None
+
+
+# ----------------------------------------------------------------------------------------------- CRM connectors
+
+@router.get("/connectors")
+async def list_connectors(auth: Dict[str, Any] = Depends(get_current_tenant_auth), tenant_id: Optional[str] = Query(None)):
+    """Supported CRMs with their setup steps, and which ones this client has connected."""
+    tid = resolve_tenant_scope(auth, tenant_id)
+    cfg = await asyncio.to_thread(crm.get_crm_settings, tid)
+    catalog = [{k: v for k, v in c.items() if k != "presets"} for c in connectors.CATALOG]
+    return {"connectors": catalog, "state": connectors.public_state(cfg), "webhook_url": _webhook_url(tid)}
+
+
+class ConnectRequest(BaseModel):
+    tenant_id: Optional[str] = None
+    credentials: Dict[str, Any] = {}
+
+
+class ConnectorUpdate(BaseModel):
+    tenant_id: Optional[str] = None
+    push_results: Optional[bool] = None
+
+
+async def _connector_scope(auth: Dict[str, Any], tenant_id: Optional[str], key: str) -> str:
+    tid = resolve_tenant_scope(auth, tenant_id)
+    if not auth.get("is_admin"):
+        await asyncio.to_thread(ent.require_feature, tid, "crm_webhook")
+    if key not in connectors.CATALOG_BY_KEY:
+        raise HTTPException(status_code=404, detail="Unknown CRM.")
+    enforce_rate_limit(f"crm_connect:{tid}", limit=30, window_seconds=600)
+    return tid
+
+
+@router.post("/connectors/{key}/connect")
+async def connect_crm(key: str, req: ConnectRequest, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
+    """Saves the CRM credentials after checking them against the CRM. Secrets are stored encrypted and never returned."""
+    tid = await _connector_scope(auth, req.tenant_id, key)
+    try:
+        res = await asyncio.to_thread(connectors.connect, tid, key, req.credentials)
+    except connectors.ConnectorError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "connected", **res}
+
+
+@router.post("/connectors/{key}/test")
+async def test_crm(key: str, auth: Dict[str, Any] = Depends(get_current_tenant_auth), tenant_id: Optional[str] = Query(None)):
+    tid = await _connector_scope(auth, tenant_id, key)
+    try:
+        account = await asyncio.to_thread(connectors.retest, tid, key)
+    except connectors.ConnectorError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "ok", "account": account}
+
+
+@router.patch("/connectors/{key}")
+async def update_crm(key: str, req: ConnectorUpdate, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
+    tid = await _connector_scope(auth, req.tenant_id, key)
+    await asyncio.to_thread(connectors.update, tid, key, req.push_results)
+    return {"status": "saved"}
+
+
+@router.delete("/connectors/{key}")
+async def disconnect_crm(key: str, auth: Dict[str, Any] = Depends(get_current_tenant_auth), tenant_id: Optional[str] = Query(None)):
+    tid = await _connector_scope(auth, tenant_id, key)
+    await asyncio.to_thread(connectors.update, tid, key, None, True)
+    return {"status": "disconnected"}
 
 
 def _webhook_url(tid: str, secret: Optional[str] = None) -> str:
@@ -209,6 +282,7 @@ class PreviewRequest(BaseModel):
     tenant_id: Optional[str] = None
     payload: Any
     field_mapping: Optional[Dict[str, str]] = None
+    crm: Optional[str] = None
 
 
 @router.post("/preview")
@@ -217,7 +291,7 @@ async def preview_extraction(req: PreviewRequest, auth: Dict[str, Any] = Depends
     tid = resolve_tenant_scope(auth, req.tenant_id)
     cfg = await asyncio.to_thread(crm.get_crm_settings, tid)
     mapping = req.field_mapping if req.field_mapping is not None else (cfg.get("field_mapping") or {})
-    leads = [crm.extract_lead(item, mapping) for item in _leads_from_payload(req.payload)]
+    leads = [crm.extract_lead(item, connectors.mapping_for(req.crm, item, mapping)) for item in _leads_from_payload(req.payload)]
     from app.services.tenant.tenant_service import load_tenant_config
     from app.services.voice_agent.agent import get_outbound_greeting
     tcfg = await asyncio.to_thread(load_tenant_config, tid)

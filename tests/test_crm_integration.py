@@ -123,6 +123,7 @@ def _sqlite_engine(monkeypatch):
         c.execute(text("CREATE TABLE calls (call_id TEXT, start_time TIMESTAMP, end_time TIMESTAMP, duration REAL, transferred BOOLEAN, outcome_tag TEXT)"))
         c.commit()
     monkeypatch.setattr(crm, "sync_engine", eng)
+    monkeypatch.setattr(crm, "read_engine", eng)
     return eng
 
 

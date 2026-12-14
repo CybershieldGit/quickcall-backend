@@ -4,6 +4,7 @@ Extracts and semantically processes:
 1. PDF 1: Business Knowledge Base (RAG chunks with vector embeddings)
 2. PDF 2: Team & Escalation Directory (Department, Role, Phone routing parsed via LLM)
 """
+from app.config import settings
 import io
 import re
 import json
@@ -186,7 +187,7 @@ def parse_team_directory_with_llm(raw_text: str) -> List[Dict[str, Any]]:
             "department": "Admissions & Inquiries",
             "name": "Senior Counselor",
             "role": "Admissions Advisor",
-            "phone": "+919560732274",
+            "phone": settings.DEFAULT_ESCALATION_NUMBER,
             "keywords": ["course", "fees", "admission", "details", "help"]
         }]
 

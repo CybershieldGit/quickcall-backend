@@ -80,7 +80,8 @@ def test_sentence_chunker_merges_fragments_and_keeps_abbreviations():
     for d in ["Oh nice", "! A B.Com", " grad, smart move. <think>x</think>Package was 32.5 LPA", " at the top. Want details?"]:
         out += c.feed(d)
     out += c.flush()
-    assert out[0] == "Oh nice! A B.Com grad, smart move."
+    # Interjections ("Oh", "Hmm") are stripped on purpose: they sound awkward when synthesised
+    assert out[0] == "Nice! A B.Com grad, smart move."
     assert "32.5 LPA" in out[1]
     assert all("think" not in s for s in out)
 

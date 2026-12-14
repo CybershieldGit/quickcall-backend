@@ -30,6 +30,7 @@ def db(monkeypatch):
         c.execute(text("INSERT INTO agents VALUES ('a1','acme',1)"))
         c.commit()
     monkeypatch.setattr(ent, "sync_engine", eng)
+    monkeypatch.setattr(ent, "read_engine", eng)
     ent.invalidate()
     ent._ACTIVE.clear()
     yield eng

@@ -61,7 +61,7 @@ class DirectClientCreateRequest(BaseModel):
 class AdminTenantCreateRequest(BaseModel):
     business_name: str
     email: str
-    password: str
+    password: Optional[str] = None  # not used: the client sets their own password from the welcome email
     reseller_id: Optional[str] = None  # None or empty string for direct client
     plan: str = "growth"  # starter | growth | enterprise
     rate_per_min: float = 5.00
@@ -505,10 +505,37 @@ def list_all_tenants():
                 "reseller_name": r[10] or "Direct Client (Platform)",
                 "assigned_numbers": r[11] or "Unassigned",
                 "total_calls": r[12] or 0,
-                "total_airtime_minutes": round(total_sec / 60.0, 1)
+                "total_airtime_minutes": round(total_sec / 60.0, 1),
+                "admin_workspace_access": r[0] in _admin_workspace_tenants(),
             })
 
         return {"status": "success", "tenants": tenants}
+
+
+def _admin_workspace_tenants() -> set:
+    return {t.strip() for t in (settings.ADMIN_WORKSPACE_TENANTS or "").split(",") if t.strip()}
+
+
+@admin_guard.post("/tenants/{tenant_id}/workspace-session")
+def admin_open_workspace(tenant_id: str, admin_user: Dict[str, Any] = Depends(get_current_admin)):
+    """Gives the admin a short-lived sign-in to one client's workspace. Only clients listed in
+    ADMIN_WORKSPACE_TENANTS; every other client's workspace stays closed to the admin."""
+    if tenant_id not in _admin_workspace_tenants():
+        raise HTTPException(status_code=403, detail="Admin access to this client's workspace is not enabled.")
+    with sync_engine.connect() as conn:
+        t = conn.execute(text("SELECT tenant_id, business_name, status FROM tenants WHERE tenant_id = :tid"),
+                         {"tid": tenant_id}).fetchone()
+    if not t:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    if t[2] in ("suspended", "terminated"):
+        raise HTTPException(status_code=409, detail=f"This client is {t[2]}; activate it before opening the workspace.")
+    by = str(admin_user.get("email") or admin_user.get("sub") or "admin")
+    print(f"[Admin] {by} opened the workspace of {t[0]} ({t[1]})")
+    token = create_access_token(
+        {"sub": t[0], "tenant_id": t[0], "role": "tenant", "opened_by_admin": by},
+        expires_delta=timedelta(hours=2),
+    )
+    return {"status": "success", "token": token, "tenant_id": t[0], "business_name": t[1]}
 
 
 @admin_guard.post("/enhance-prompt")
@@ -524,8 +551,23 @@ def admin_enhance_prompt(req: EnhancePromptRequest, admin_user: Dict[str, Any] =
     )
 
 
+@admin_guard.post("/tenants/{tenant_id}/login-link")
+def admin_send_login_link(tenant_id: str, admin_user: Dict[str, Any] = Depends(get_current_admin)):
+    """Emails the client a fresh link to set their password (a welcome link that also works as a reset)."""
+    from app.services.tenant import account_links
+    with sync_engine.connect() as conn:
+        t = conn.execute(text("SELECT tenant_id, email, business_name FROM tenants WHERE tenant_id = :tid"), {"tid": tenant_id}).fetchone()
+    if not t:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    if not t[1] or "@" not in t[1]:
+        raise HTTPException(status_code=400, detail="This client has no email address on file.")
+    res = account_links.send_welcome(t[0], t[1], t[2], invited_by=str(admin_user.get("email") or "admin"))
+    return {"status": "success", "email": t[1], **res,
+            "message": f"Password link sent to {t[1]}." if res["sent"] else "Couldn't send the email. Copy the link and send it to them yourself."}
+
+
 @admin_guard.post("/tenants")
-def admin_create_tenant(req: AdminTenantCreateRequest):
+def admin_create_tenant(req: AdminTenantCreateRequest, admin_user: Dict[str, Any] = Depends(get_current_admin)):
     """
     Onboards a new tenant directly from Admin Panel.
     Can be assigned to a Reseller Partner or direct to Platform.
@@ -569,7 +611,7 @@ def admin_create_tenant(req: AdminTenantCreateRequest):
             "tid": tenant_id,
             "name": req.business_name,
             "email": req.email,
-            "pwd": hash_password(validate_new_password(req.password)),
+            "pwd": None,  # the client chooses their password from the welcome email
             "key": api_key,
             "plan": req.plan,
             "rid": reseller_id,
@@ -638,16 +680,22 @@ def admin_create_tenant(req: AdminTenantCreateRequest):
         assign_plan_for_new_tenant(tenant_id, req.plan or "starter", updated_by="admin")
 
         try:
-            from app.core.tenant_service import _TENANT_CONFIG_CACHE, set_did_tenant_mapping
-            _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+            from app.core.tenant_service import clear_tenant_config_cache, set_did_tenant_mapping
+            clear_tenant_config_cache(tenant_id)
             if assigned_did:
                 set_did_tenant_mapping(assigned_did, tenant_id)
         except Exception:
             pass
 
+        # No password is set for the client: they choose one from the welcome email
+        from app.services.tenant import account_links
+        invite = account_links.send_welcome(tenant_id, req.email, req.business_name, invited_by=str(admin_user.get("email") or "admin"))
+
         return {
             "status": "success",
-            "message": f"Tenant '{req.business_name}' onboarded successfully!",
+            "message": (f"Client created. We emailed {req.email} a link to set their password." if invite["sent"]
+                        else "Client created, but the welcome email couldn't be sent. Copy the setup link and send it to them."),
+            "invite": invite,
             "tenant": {
                 "tenant_id": tenant_id,
                 "business_name": req.business_name,
@@ -771,6 +819,8 @@ def update_tenant_status(
     from app.core.tenant_service import clear_did_cache, clear_agent_cache
     clear_did_cache()
     clear_agent_cache()
+    from app.core.auth import invalidate_tenant_auth_cache
+    invalidate_tenant_auth_cache(tenant_id)
     return {
         "status": "success",
         "tenant_id": tenant_id,

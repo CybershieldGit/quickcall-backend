@@ -22,23 +22,23 @@ def feed(det, energy, n, dictating=False):
     return events
 
 
-def test_end_of_turn_after_600ms_with_speculation_first():
+def test_end_of_turn_after_500ms_with_speculation_first():
     det = TurnDetector(adaptive=False)
     feed(det, NOISE, 10)
     evs = feed(det, SPEECH, 50)                     # 1 s of speech
     assert [e.kind for e in evs] == ["speech_start"]
-    evs = feed(det, NOISE, 30)                      # 600 ms silence
+    evs = feed(det, NOISE, 30)                      # 600 ms silence (turn ends at 500)
     kinds = [e.kind for e in evs]
     assert kinds == ["speculate", "end"]
     spec_idx = None
-    # speculative point is 300 ms before the end
+    # speculative point is 350 ms before the end, i.e. 150 ms into the pause
     det2 = TurnDetector(adaptive=False)
     feed(det2, SPEECH, 50)
     for i in range(30):
         ev = det2.feed(FRAME, NOISE)
         if ev and ev.kind == "speculate":
             spec_idx = i
-    assert spec_idx == 14                           # 15th silent frame = 300 ms
+    assert spec_idx == 7                            # 8th silent frame = 160 ms
     assert evs[-1].speculation_valid is True
     assert evs[-1].audio_ms >= 1000
 
@@ -76,7 +76,8 @@ def test_adaptive_threshold_tracks_line_noise():
     assert quiet.threshold == 400                   # soft speakers (500 RMS) are now heard
     noisy = TurnDetector(adaptive=True)
     feed(noisy, 300, 100)
-    assert 850 <= noisy.threshold <= 1000           # hiss at 600 RMS no longer opens a turn
+    from app.services.voice_agent.turn_taking import MAX_THRESHOLD
+    assert 850 <= noisy.threshold <= MAX_THRESHOLD  # hiss at 600 RMS no longer opens a turn (ceiling is set in .env)
     assert feed(noisy, 600, 20) == []
 
 
@@ -113,12 +114,12 @@ def test_unclear_audio_policy_never_transfers_on_two_blips():
         assert p.on_unclear(1200, can_escalate=False) == "reprompt_again"
 
 
-def test_100ms_chunks_end_turn_after_600ms_not_3s():
+def test_100ms_chunks_end_turn_after_500ms_not_3s():
     det = TurnDetector(adaptive=False)
     big = b"\x01\x00" * 1600                              # 100 ms chunk (Exotel)
     evs = [det.feed(big, SPEECH) for _ in range(10)]      # 1 s speech
     evs = [e for e in (det.feed(big, NOISE) for _ in range(6)) if e]
-    assert [e.kind for e in evs] == ["speculate", "end"]  # ends after 6 x 100 ms = 600 ms
+    assert [e.kind for e in evs] == ["speculate", "end"]  # ends after 5 x 100 ms = 500 ms
 
 
 def test_barge_in_needs_sustained_speech_not_a_click():
@@ -131,3 +132,105 @@ def test_barge_in_needs_sustained_speech_not_a_click():
     b2 = BargeInDetector(trigger_ms=80)
     assert b2.feed(1600, 5000, 800) is False                # single loud 100 ms chunk is not enough
     assert b2.feed(1600, 5000, 800) is True
+
+
+def test_outdated_speculation_is_not_cancelled():
+    """Cancelling an in-flight STT request closes its connection; the next turn then paid a slow reconnect."""
+    async def run():
+        started, finished = [], []
+
+        async def slow_stt(audio, dictating):
+            started.append(1)
+            await asyncio.sleep(0.05)
+            finished.append(1)
+            return ("partial", "en-IN")
+
+        st = SpeculativeTranscriber(slow_stt)
+        st.speculate(b"x" * 3200)
+        await asyncio.sleep(0)
+        st.invalidate()                          # caller kept talking
+        await asyncio.sleep(0.1)
+        assert finished == [1] and st.wasted == 1  # ran to completion, result ignored
+
+    asyncio.run(run())
+
+
+class _FakeLive:
+    def __init__(self, text="what is the fee", fail=False):
+        self.sent, self.finalized, self.closed, self.failed, self.text = [], 0, False, fail, text
+
+    def send(self, b):
+        self.sent.append(b)
+
+    def finalize_now(self):
+        self.finalized += 1
+
+    def close(self):
+        self.closed = True
+
+    def begin_turn(self, audio):
+        self.send(audio)
+
+    def abandon_turn(self):
+        self.closed = True  # the test only checks the turn was let go
+
+    async def result(self, no_speech_since_finalize):
+        return ("", "") if self.failed else (self.text, "en-IN")
+
+
+def test_streaming_turn_uses_live_text_and_skips_upload():
+    async def run():
+        uploads = []
+
+        async def stt(audio, dictating):
+            uploads.append(len(audio))
+            return ("uploaded", "en-IN")
+
+        live = _FakeLive()
+        st = SpeculativeTranscriber(stt, live_factory=lambda: live)
+        st.start_live(b"pre")
+        st.feed_live(b"a")
+        st.speculate(b"pre-a", False)            # pause: early finalize instead of an upload
+        text, _ = await st.finalize(b"pre-a", speculation_valid=True)
+        assert text == "what is the fee" and uploads == [] and live.finalized == 1
+        assert live.sent == [b"pre", b"a"]
+
+    asyncio.run(run())
+
+
+def test_streaming_failure_falls_back_to_upload():
+    async def run():
+        async def stt(audio, dictating):
+            return ("uploaded", "en-IN")
+
+        live = _FakeLive(fail=True)
+        st = SpeculativeTranscriber(stt, live_factory=lambda: live)
+        st.start_live(b"pre")
+        st.speculate(b"pre", False)              # live failed: one-shot speculation runs instead
+        text, _ = await st.finalize(b"pre", speculation_valid=True)
+        assert text == "uploaded"
+
+    asyncio.run(run())
+
+
+def test_discarded_turn_lets_go_of_live_turn():
+    live = _FakeLive()
+    st = SpeculativeTranscriber(lambda a, d: None, live_factory=lambda: live)
+    st.start_live(b"click")
+    st.end_live()
+    assert live.closed and st.live is None
+
+
+def test_streaming_off_behaves_as_before():
+    st = SpeculativeTranscriber(lambda a, d: None, live_factory=lambda: None)
+    st.start_live(b"x")
+    assert st.live is None
+
+
+def test_deepgram_foreign_language_guesses_are_dropped():
+    """Conference-room audio made Deepgram 'hear' Turkish, Russian, Korean... Only English/Hindi are accepted."""
+    from app.services.ai.stt_engine import finish_deepgram_transcript
+    for garbage in ["А мы ли курткой варим в воду?", "아하 LWC", "Mặt lại"]:
+        assert finish_deepgram_transcript(garbage, 0.9, None, None, "test")[0] == ""
+    assert finish_deepgram_transcript("Twelve week performance marketing course.", 0.9, None, None, "test")[0]
+    assert finish_deepgram_transcript("मुझे placement के बारे में बताओ", 0.9, None, None, "test")[0]

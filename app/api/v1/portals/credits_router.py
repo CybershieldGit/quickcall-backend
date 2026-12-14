@@ -1,6 +1,7 @@
 """
 Client credits (1 credit = ₹1): balance, history and Razorpay online recharge.
 """
+import asyncio
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
@@ -160,7 +161,7 @@ async def razorpay_webhook(request: Request):
     order_id = order.get("id") or payment.get("order_id")
     if name in ("payment.captured", "order.paid") and order_id and payment.get("id"):
         try:
-            cr.settle_order(order_id, payment["id"], paid_paise=payment.get("amount"))
+            await asyncio.to_thread(cr.settle_order, order_id, payment["id"], paid_paise=payment.get("amount"))
         except Exception as e:
             print(f"[Credits] Webhook settle failed for {order_id}: {e}")
             raise HTTPException(status_code=500, detail="Settle failed")

@@ -9,6 +9,9 @@ Flow
     -> VoiceAgent picks up the lead context (personalised outbound greeting + LLM context)
     -> call ends -> summary -> finalize_call(): result stored + signed callback POSTed to the CRM
 
+Native connectors (Zoho, LeadSquared, Freshsales, HubSpot, Pipedrive, Bitrix24) live in connectors.py: the
+webhook URL carries ?crm=<key> to pick that CRM's field preset, and results are written back as notes.
+
 Works with any CRM: fields are found automatically in common payload shapes (flat, HubSpot properties.x.value,
 Pipedrive phone lists, Zoho data[0], nested objects) and can be pinned per client with a dot-path field mapping.
 """
@@ -31,7 +34,7 @@ import httpx
 from sqlalchemy import text
 
 from app.config import settings
-from app.db.session import sync_engine
+from app.db.session import read_engine, sync_engine
 
 CRM_RULES_KEY = "crm"
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -232,7 +235,7 @@ def lead_context_for_prompt(ctx: Dict[str, Any]) -> str:
 # ----------------------------------------------------------------------------------------------- settings
 
 def _load_rules(tenant_id: str) -> Tuple[Optional[str], Dict[str, Any]]:
-    with sync_engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text("SELECT config_id, business_rules FROM tenant_config WHERE tenant_id = :tid ORDER BY version DESC LIMIT 1"),
             {"tid": tenant_id},
@@ -291,7 +294,7 @@ def verify_webhook_token(tenant_id: str, token: Optional[str]) -> bool:
 
 
 def public_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    out = {k: v for k, v in cfg.items() if k != "secret"}
+    out = {k: v for k, v in cfg.items() if k not in ("secret", "connectors")}  # connector creds stay server-side
     out["has_secret"] = bool(cfg.get("secret"))
     return out
 
@@ -359,18 +362,12 @@ def enqueue_lead(tenant_id: str, lead: Dict[str, Any], cfg: Dict[str, Any], agen
     return {"request_id": request_id, "status": status, "scheduled_for": when, "duplicate": False}
 
 
-def get_request(request_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    with sync_engine.connect() as conn:
-        row = conn.execute(text("""
-            SELECT request_id, tenant_id, external_id, phone, lead_name, status, attempts, max_attempts,
-                   next_attempt_at, call_id, last_error, result, callback_status, created_at, updated_at
-            FROM crm_call_requests WHERE request_id = :rid
-        """), {"rid": request_id}).fetchone()
-    if not row or (tenant_id and row[1] != tenant_id):
-        return None
-    keys = ["request_id", "tenant_id", "external_id", "phone", "lead_name", "status", "attempts", "max_attempts",
-            "next_attempt_at", "call_id", "last_error", "result", "callback_status", "created_at", "updated_at"]
-    out = dict(zip(keys, row))
+_REQUEST_COLS = ("request_id", "tenant_id", "external_id", "phone", "lead_name", "status", "attempts", "max_attempts",
+                 "next_attempt_at", "call_id", "last_error", "result", "callback_status", "created_at", "updated_at")
+
+
+def _request_dict(row) -> Dict[str, Any]:
+    out = dict(zip(_REQUEST_COLS, row))
     if isinstance(out.get("result"), str):
         try:
             out["result"] = json.loads(out["result"])
@@ -379,6 +376,15 @@ def get_request(request_id: str, tenant_id: Optional[str] = None) -> Optional[Di
     for k in ("next_attempt_at", "created_at", "updated_at"):
         out[k] = _iso(out.get(k))
     return out
+
+
+def get_request(request_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    with read_engine.connect() as conn:
+        row = conn.execute(text(f"SELECT {', '.join(_REQUEST_COLS)} FROM crm_call_requests WHERE request_id = :rid"),
+                           {"rid": request_id}).fetchone()
+    if not row or (tenant_id and row[1] != tenant_id):
+        return None
+    return _request_dict(row)
 
 
 def _iso(value: Any) -> Optional[str]:
@@ -390,16 +396,12 @@ def _iso(value: Any) -> Optional[str]:
 
 
 def list_requests(tenant_id: str, limit: int = 25) -> List[Dict[str, Any]]:
-    with sync_engine.connect() as conn:
-        rows = conn.execute(text("""
-            SELECT request_id FROM crm_call_requests WHERE tenant_id = :tid ORDER BY created_at DESC LIMIT :lim
+    with read_engine.connect() as conn:
+        rows = conn.execute(text(f"""
+            SELECT {', '.join(_REQUEST_COLS)} FROM crm_call_requests
+            WHERE tenant_id = :tid ORDER BY created_at DESC LIMIT :lim
         """), {"tid": tenant_id, "lim": limit}).fetchall()
-    out = []
-    for (rid,) in rows:
-        r = get_request(rid, tenant_id)
-        if r:
-            out.append(r)
-    return out
+    return [_request_dict(r) for r in rows]
 
 
 def cancel_request(request_id: str, tenant_id: str) -> bool:
@@ -561,6 +563,12 @@ async def _process_once():
         did = await asyncio.to_thread(get_tenant_did, tid, "rpdigital")
         did = did or settings.RPDIGITAL_DID_NUMBER
         sip = get_asterisk_sip_client(did)
+        if not sip.can_present(did):
+            # Retried later: works as soon as the number gets its own RP Digital extension
+            from app.core.audio.sip_client import caller_id_problem
+            await asyncio.to_thread(_update, rid, next_attempt_at=datetime.utcnow() + timedelta(minutes=15),
+                                    last_error=caller_id_problem(did, sip)[:480])
+            continue
         if not (sip.is_registered and sip.is_running):
             await asyncio.to_thread(_update, rid, next_attempt_at=datetime.utcnow() + timedelta(seconds=60),
                                     last_error="RP Digital line not registered; will retry")
@@ -732,4 +740,8 @@ def send_callback_async(request_id: str, event: str):
         status = deliver_callback(req["tenant_id"], payload)
         _safe(_update, request_id, callback_status=status[:64])
         print(f"[CRM] Callback {event} for {request_id}: {status}")
+        if event in ("call.completed", "call.failed"):
+            # Also write the result onto the record in the client's connected CRM (Zoho, LeadSquared...)
+            from app.services.integrations.connectors import crm_safe_push
+            crm_safe_push(request_id, event)
     threading.Thread(target=_run, daemon=True).start()

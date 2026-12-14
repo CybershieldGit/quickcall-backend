@@ -1,9 +1,12 @@
 """
 Enterprise TTS Pipeline for QwickCall
-Primary: Microsoft Edge-TTS Neural Voice (en-IN-NeerjaNeural)
-Fallback: Sarvam AI / ElevenLabs
+Primary: Cartesia Sonic when TTS_ENGINE=cartesia (one voice, every supported language)
+Fallback: Microsoft Edge-TTS Neural Voice, then Sarvam AI / ElevenLabs
 """
+import contextvars
+import hashlib
 import io
+import os
 import re
 import struct
 import base64
@@ -25,6 +28,37 @@ from app.config import settings
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _AUDIO_CHUNK_CACHE: OrderedDict = OrderedDict()
 MAX_TTS_CACHE_ENTRIES: int = 300
+
+# Greetings, fillers and other fixed lines are kept on disk, so a restart doesn't buy the same audio from Sarvam again
+# (~3,400 characters, about Rs 10, per restart). Only startup warm-up writes here: nothing a caller said or that names them.
+STATIC_CLIP_DIR = os.getenv("TTS_STATIC_CLIP_DIR", os.path.join(os.path.dirname(__file__), "..", "..", "..", "data", "tts_static"))
+# Set per warm-up line; becomes True only when Sarvam itself spoke it, so a stand-in voice is never kept.
+_SARVAM_SPOKE: contextvars.ContextVar = contextvars.ContextVar("_SARVAM_SPOKE", default=None)
+
+
+def _static_clip_path(key: str) -> str:
+    sound = f"{key}|{getattr(settings, 'SARVAM_MODEL', '')}|{_sarvam_voice_params()}"
+    return os.path.join(STATIC_CLIP_DIR, hashlib.sha256(sound.encode()).hexdigest() + ".pcm")
+
+
+def load_static_clip(key: str) -> bytes:
+    try:
+        with open(_static_clip_path(key), "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def save_static_clip(key: str, pcm: bytes):
+    try:
+        os.makedirs(STATIC_CLIP_DIR, exist_ok=True)
+        path = _static_clip_path(key)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(pcm)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"[TTSEngine] Could not keep a fixed line on disk: {e}")
 
 def _get_http_client() -> httpx.AsyncClient:
     global _HTTP_CLIENT
@@ -63,11 +97,22 @@ def get_inaudible_prompt_message(language: Optional[str] = None) -> str:
 
 
 def get_still_unclear_message(language: Optional[str] = None) -> str:
-    """Second consecutive unclear turn: suggest a fix instead of repeating the same line."""
+    """Second unclear turn in a row (noise, several people talking): never guess; ask for a quieter place or a
+    better time. A callback request ends up in the call summary as the team's next action."""
     lang = (language or "hi-IN").lower()
     if lang.startswith("en"):
-        return "I'm still having a little trouble hearing you. Could you speak a bit closer to the phone?"
-    return "Abhi bhi aawaz thodi clear nahi aa rahi. Phone thoda paas rakh ke bolenge?"
+        return ("It sounds like there's a lot of noise around you, and several voices, so I can't hear you clearly. "
+                "Could you move to a quieter spot? Or just tell me a better time and we'll call you back then.")
+    return ("Lagta hai aapke aas-paas kaafi noise hai aur kaafi log bol rahe hain, isliye aapki aawaz clear nahi aa rahi. "
+            "Kya aap thodi shaant jagah par aa sakte hain? Ya bata dijiye kab free honge, hum aapko tab call kar lenge.")
+
+
+def get_unclear_meaning_message(language: Optional[str] = None) -> str:
+    """First time the words came through but made no sense (jumbled, cut off): ask once, don't interpret."""
+    lang = (language or "hi-IN").lower()
+    if lang.startswith("en"):
+        return "Sorry, I didn't quite catch that. Could you say it once more?"
+    return "Sorry, main theek se samajh nahi paayi. Ek baar phir se bolenge?"
 
 
 def _tts_cache_key(clean_text: str, target_sample_rate: int, voice_id: Optional[str] = None) -> str:
@@ -77,6 +122,9 @@ def _tts_cache_key(clean_text: str, target_sample_rate: int, voice_id: Optional[
     agent_voice = resolve_agent_voice(voice_id)
     if agent_voice:
         engine, speaker = agent_voice
+    if cartesia_primary() and (not agent_voice or agent_voice[0] in ("edge", "cartesia")):
+        engine, speaker = "cartesia", f"{_cartesia_voice_for(voice_id, _cartesia_language(clean_text, None))}" \
+                                      f"_{getattr(settings, 'CARTESIA_EMOTION', '')}{getattr(settings, 'CARTESIA_SPEED', '')}"
     use_acoustics = getattr(settings, "ENABLE_OFFICE_ACOUSTICS", False)
     wet_mix = getattr(settings, "OFFICE_ACOUSTICS_WET", 0.0)
     use_headset = getattr(settings, "ENABLE_HEADSET_OFFICE_SOUND", False)
@@ -104,6 +152,14 @@ def is_tts_cached(text: str, target_sample_rate: int = 8000, language_code: Opti
 
 async def warmup_tts():
     """Pre-warms persistent TLS connection to TTS and pre-caches common greetings and emergency fallbacks for 0ms, 0-cost playback."""
+    token = TTS_PATIENT.set(True)  # only for this warmup: reset so later startup tasks don't inherit it
+    try:
+        await _warmup_tts()
+    finally:
+        TTS_PATIENT.reset(token)
+
+
+async def _warmup_tts():
     try:
         await SARVAM_SOCKET_POOL.prewarm()
     except Exception as e:
@@ -339,9 +395,11 @@ def _detect_sarvam_language(text: str) -> str:
     if not text:
         return getattr(settings, "SARVAM_LANGUAGE_CODE", "hi-IN")
 
-    # 1. Native Devanagari script presence -> always hi-IN
-    if any('\u0900' <= c <= '\u097F' for c in text):
-        return "hi-IN"
+    # 1. Native script: Devanagari is Hindi; Tamil, Telugu, Bengali etc. scripts are their own language
+    from app.services.ai.languages import script_language
+    native = script_language(text)
+    if native:
+        return native
 
     # 2. Explicit Hindi/English requests
     lower_text = text.lower().strip()
@@ -392,11 +450,25 @@ async def _stream_edge_tts_pcm(text: str, target_sample_rate: int = 8000, voice:
     """
     if voice:
         pass
-    elif not getattr(settings, "IS_PRODUCTION", False) and any('\u0900' <= char <= '\u097F' for char in text):
-        voice = getattr(settings, "EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
     else:
-        voice = getattr(settings, "EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
+        voice = _edge_voice_for(None, text)
 
+    # Microsoft's free Edge service sometimes answers with no audio at all ("No audio was received"), in bursts.
+    # While Edge is the live voice that means a silent caller, so retry: but only while nothing has been played,
+    # otherwise the caller would hear the start of the sentence twice.
+    for attempt in range(3):
+        sent = False
+        async for pcm in _stream_edge_tts_pcm_once(text, target_sample_rate, voice):
+            sent = True
+            yield pcm
+        if sent:
+            return
+        if attempt < 2:
+            await asyncio.sleep(0.25 * (attempt + 1))
+    print(f"[TTSEngine] Edge-TTS gave no audio after 3 tries ({voice}): {text[:60]!r}")
+
+
+async def _stream_edge_tts_pcm_once(text: str, target_sample_rate: int, voice: str):
     try:
         import av
         comm = edge_tts.Communicate(text, voice)
@@ -661,6 +733,8 @@ async def _stream_sarvam_ws_pcm(clean_text: str, target_sample_rate: int = 8000,
             if sock is not None:
                 SARVAM_SOCKET_POOL.release(sock, lang, reusable=completed, speaker=speaker)
         if emitted_any or completed:
+            if completed and emitted_any and _SARVAM_SPOKE.get() is not None:
+                _SARVAM_SPOKE.get()["ok"] = True
             return
         # A pooled socket can be silently dead (server-side idle close): retry once on a fresh one.
 
@@ -703,8 +777,15 @@ async def synthesize_pcm(text: str, target_sample_rate: int = 8000, language_cod
     engine = getattr(settings, "TTS_ENGINE", "edge-tts").lower()
     is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
 
+    # 0. Cartesia (Edge takes over inside if it fails)
+    if cartesia_primary():
+        pcm = b"".join([c async for c in _cartesia_chunks(clean_text, None, target_sample_rate, language_code)])
+        if pcm:
+            return _postprocess_pcm(pcm, target_sample_rate)
+
     # 1. Primary when edge-tts or production: Microsoft Neural Voice (en-IN-NeerjaNeural)
-    if engine in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):
+    # (with Sarvam configured it goes first in production too, else fillers had a different voice from the answers)
+    if engine in ("edge-tts", "edgetts", "edge_tts", "microsoft") or (getattr(settings, "IS_PRODUCTION", False) and engine != "sarvam"):
         pcm = await _synthesize_edge_tts_pcm(clean_text, target_sample_rate=target_sample_rate)
         if pcm:
             return _postprocess_pcm(pcm, target_sample_rate)
@@ -819,6 +900,8 @@ def resolve_agent_voice(voice_id: Optional[str]) -> Optional[Tuple[str, str]]:
         return ("sarvam", v.split(":", 1)[1])
     if v.startswith("aura"):
         return ("deepgram", v)
+    if v.startswith("cartesia:"):
+        return ("cartesia", v.split(":", 1)[1])
     return ("elevenlabs", v)
 
 
@@ -826,7 +909,11 @@ def _edge_voice_for(voice_id: Optional[str], text: str) -> str:
     """The Edge voice to speak `text` for this agent: its own Edge voice, or the same-gender Indian voice. Hindi written
     in Devanagari goes to the Hindi voice of the same gender, since English voices can't read it."""
     male = (voice_id or "") in _MALE_VOICES
-    devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
+    from app.services.ai.languages import script_language, LANGUAGES
+    native = script_language(text)
+    if native and native != "hi-IN":
+        return LANGUAGES[native]["edge"][1 if male else 0]
+    devanagari = native == "hi-IN"
     if voice_id and voice_id.endswith("Neural"):
         if devanagari and not voice_id.startswith("hi-"):
             return "hi-IN-MadhurNeural" if male else "hi-IN-SwaraNeural"
@@ -839,16 +926,17 @@ def _edge_voice_for(voice_id: Optional[str], text: str) -> str:
 def _engine_available(engine: str) -> bool:
     if engine == "edge":
         return True
-    key = {"sarvam": "SARVAM_API_KEY", "deepgram": "DEEPGRAM_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY"}.get(engine)
+    key = {"sarvam": "SARVAM_API_KEY", "deepgram": "DEEPGRAM_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY",
+           "cartesia": "CARTESIA_API_KEY"}.get(engine)
     if not key or not getattr(settings, key, None):
         return False
     return _ENGINE_DOWN_UNTIL.get(engine, 0.0) <= time.monotonic()
 
 
-def _mark_engine_down(engine: str):
+def _mark_engine_down(engine: str, seconds: float = _ENGINE_DOWN_S):
     if engine != "edge":
-        _ENGINE_DOWN_UNTIL[engine] = time.monotonic() + _ENGINE_DOWN_S
-        print(f"[TTSEngine] {engine} produced no audio; using Edge for the next {_ENGINE_DOWN_S:.0f}s")
+        _ENGINE_DOWN_UNTIL[engine] = time.monotonic() + seconds
+        print(f"[TTSEngine] {engine} produced no audio; using Edge for the next {seconds:.0f}s")
 
 
 async def _stream_deepgram_pcm(text: str, model: str, target_sample_rate: int = 8000):
@@ -899,6 +987,172 @@ async def _stream_elevenlabs_pcm(text: str, voice: str, target_sample_rate: int 
                 yield bytes(buffer) + b"\x00" * ((640 - len(buffer) % 640) % 640)
     except Exception as e:
         print(f"[TTSEngine] ElevenLabs exception: {e}")
+
+
+CARTESIA_API = "https://api.cartesia.ai"
+# The Cartesia plan caps simultaneous requests (2 on the current plan); more get a 429. Requests queue for a slot,
+# and a sentence that can't get one quickly is spoken by Edge rather than leaving the caller in silence.
+_CARTESIA_SLOTS: Optional[asyncio.Semaphore] = None
+_CARTESIA_SLOT_WAIT_S = 0.6
+# Startup pre-recording (greetings, fillers) waits its turn instead: those clips are cached and replayed in calls,
+# so an Edge stand-in there would put a second voice into every call.
+import contextvars
+TTS_PATIENT = contextvars.ContextVar("tts_patient", default=False)
+
+
+def _cartesia_slots() -> asyncio.Semaphore:
+    global _CARTESIA_SLOTS
+    if _CARTESIA_SLOTS is None:
+        _CARTESIA_SLOTS = asyncio.Semaphore(max(1, int(getattr(settings, "CARTESIA_MAX_CONCURRENT", 2))))
+    return _CARTESIA_SLOTS
+
+
+def cartesia_primary() -> bool:
+    """Cartesia is the platform voice: TTS_ENGINE=cartesia with a key set."""
+    return getattr(settings, "TTS_ENGINE", "").lower() == "cartesia" and bool(getattr(settings, "CARTESIA_API_KEY", ""))
+
+
+def _cartesia_voice_for(voice_id: Optional[str], language: str = "hi") -> str:
+    """The Cartesia voice for an agent in one language: its own Cartesia voice, else that language's counselor voice
+    of the same gender as its saved (Edge/Sarvam/...) voice, so switching engines never changes female to male.
+    CARTESIA_VOICE_ID / _MALE in .env override the English/Hindi counselor."""
+    rv = resolve_agent_voice(voice_id)
+    if rv and rv[0] == "cartesia":
+        return rv[1]
+    from app.services.ai.languages import LANGUAGES
+    male = (voice_id or "") in _MALE_VOICES
+    if language in ("en", "hi"):
+        override = getattr(settings, "CARTESIA_VOICE_ID_MALE" if male else "CARTESIA_VOICE_ID", "")
+        if override:
+            return override
+    info = next((v for v in LANGUAGES.values() if v["cartesia"] == language), LANGUAGES["hi-IN"])
+    return info["cartesia_voices"][1 if male else 0]
+
+
+def _cartesia_generation() -> Dict:
+    """Delivery: a little slower than default, with a warm, settled emotion, like a counselor on the phone."""
+    cfg: Dict = {"speed": float(getattr(settings, "CARTESIA_SPEED", 0.95))}
+    emotion = getattr(settings, "CARTESIA_EMOTION", "content")
+    if emotion:
+        cfg["emotion"] = emotion
+    return cfg
+
+
+def _cartesia_language(clean_text: str, language_code: Optional[str]) -> str:
+    """Cartesia language for one sentence: its script decides (Tamil text is spoken as Tamil). Latin text is
+    Hindi when it is Hinglish or the call is in Hindi, otherwise English."""
+    from app.services.ai.languages import LANGUAGES, language_of_text, normalize
+    native = language_of_text(clean_text, language_code)
+    if native:
+        return LANGUAGES[native]["cartesia"]
+    lang = normalize(language_code)
+    if lang and LANGUAGES[lang].get("script") is None and lang not in ("en-IN", "hi-IN", "mr-IN"):
+        return LANGUAGES[lang]["cartesia"]  # Spanish, French, German are written in Latin letters
+    if _detect_sarvam_language(clean_text) == "hi-IN" or (lang == "hi-IN" and is_indic_text(clean_text)):
+        return "hi"
+    return "en"
+
+
+async def _stream_cartesia_pcm(text: str, voice: str, language: str, target_sample_rate: int = 8000,
+                               status: Optional[Dict] = None):
+    """Cartesia Sonic streaming TTS: raw 16-bit PCM at the call's sample rate, in 640-byte chunks.
+    `status["code"]` gets the HTTP status (0 on a network error)."""
+    headers = {"X-API-Key": settings.CARTESIA_API_KEY, "Cartesia-Version": getattr(settings, "CARTESIA_VERSION", "2025-04-16"),
+               "Content-Type": "application/json"}
+    payload = {
+        "model_id": getattr(settings, "CARTESIA_MODEL", "sonic-3"),
+        "transcript": text,
+        "voice": {"mode": "id", "id": voice},
+        "language": language,
+        "generation_config": _cartesia_generation(),
+        "output_format": {"container": "raw", "encoding": "pcm_s16le", "sample_rate": target_sample_rate},
+    }
+    client = _get_http_client()
+    try:
+        async with client.stream("POST", f"{CARTESIA_API}/tts/bytes", headers=headers, json=payload, timeout=12.0) as response:
+            if status is not None:
+                status["code"] = response.status_code
+            if response.status_code != 200:
+                body = await response.aread()
+                print(f"[TTSEngine] Cartesia error ({response.status_code}): {body.decode('utf-8', errors='ignore')[:200]}")
+                return
+            buffer = bytearray()
+            async for chunk in response.aiter_bytes():
+                buffer.extend(chunk)
+                while len(buffer) >= 640:
+                    out = bytes(buffer[:640])
+                    del buffer[:640]
+                    yield out
+            if buffer:
+                yield bytes(buffer) + b"\x00" * ((640 - len(buffer) % 640) % 640)
+    except Exception as e:
+        if status is not None:
+            status.setdefault("code", 0)
+        print(f"[TTSEngine] Cartesia exception: {e}")
+
+
+async def generate_cartesia_mp3(text: str, voice_id: Optional[str] = None, language_code: Optional[str] = None) -> Optional[bytes]:
+    """Whole-sentence MP3 from Cartesia, for browser previews."""
+    clean_text = clean_text_for_speech(text)
+    if not clean_text or not _engine_available("cartesia"):
+        return None
+    headers = {"X-API-Key": settings.CARTESIA_API_KEY, "Cartesia-Version": getattr(settings, "CARTESIA_VERSION", "2025-04-16"),
+               "Content-Type": "application/json"}
+    payload = {
+        "model_id": getattr(settings, "CARTESIA_MODEL", "sonic-3"),
+        "transcript": clean_text,
+        "voice": {"mode": "id", "id": _cartesia_voice_for(voice_id, _cartesia_language(clean_text, language_code))},
+        "language": _cartesia_language(clean_text, language_code),
+        "generation_config": _cartesia_generation(),
+        "output_format": {"container": "mp3", "sample_rate": 44100, "bit_rate": 128000},
+    }
+    try:
+        async with _cartesia_slots():
+            res = await _get_http_client().post(f"{CARTESIA_API}/tts/bytes", headers=headers, json=payload, timeout=15.0)
+        if res.status_code == 200 and res.content:
+            return res.content
+        print(f"[TTSEngine] Cartesia preview error ({res.status_code}): {res.text[:200]}")
+        if res.status_code in (401, 402, 403):
+            _mark_engine_down("cartesia", 1800.0)
+    except Exception as e:
+        print(f"[TTSEngine] Cartesia preview exception: {e}")
+    return None
+
+
+async def _cartesia_chunks(clean_text: str, voice_id: Optional[str], target_sample_rate: int, language_code: Optional[str],
+                           state: Optional[Dict] = None):
+    """Cartesia first. If it is busy (all slots in use, or a 429) Edge speaks this one sentence; if it is failing
+    (bad key, no credit, outage) it is skipped for a while. `state["fallback"]` is set when Edge spoke."""
+    if _engine_available("cartesia"):
+        slots = _cartesia_slots()
+        try:
+            await asyncio.wait_for(slots.acquire(), timeout=60.0 if TTS_PATIENT.get() else _CARTESIA_SLOT_WAIT_S)
+            got_slot = True
+        except asyncio.TimeoutError:
+            got_slot = False
+            print("[TTSEngine] Cartesia busy (all slots in use); Edge speaks this sentence")
+        if got_slot:
+            status: Dict = {}
+            emitted = False
+            try:
+                c_lang = _cartesia_language(clean_text, language_code)
+                async for chunk in _stream_cartesia_pcm(clean_text, _cartesia_voice_for(voice_id, c_lang), c_lang,
+                                                        target_sample_rate, status=status):
+                    emitted = True
+                    yield chunk
+            finally:
+                slots.release()
+            if emitted:
+                return
+            if status.get("code") in (401, 402, 403):
+                _mark_engine_down("cartesia", 1800.0)  # bad key or out of credits: won't fix itself in minutes
+            elif status.get("code") != 429:
+                _mark_engine_down("cartesia")
+    if state is not None:
+        state["fallback"] = True
+    async for chunk in _stream_edge_tts_pcm(clean_text, target_sample_rate=target_sample_rate,
+                                            voice=_edge_voice_for(voice_id, clean_text)):
+        yield chunk
 
 
 async def _agent_voice_chunks(clean_text: str, voice_id: str, target_sample_rate: int, language_code: Optional[str]):
@@ -958,7 +1212,18 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
             yield chunk
         return
 
-    can_cache = len(clean_text) <= 220
+    warming = TTS_PATIENT.get()
+    if warming:
+        saved = load_static_clip(cache_key)
+        if saved:
+            chunks = [saved[i:i + 640] for i in range(0, len(saved), 640)]
+            _AUDIO_CHUNK_CACHE[cache_key] = chunks
+            for chunk in chunks:
+                yield chunk
+            return
+        _SARVAM_SPOKE.set({})
+
+    can_cache = len(clean_text) <= 220 or warming
     collected_chunks: List[bytes] = []
     flt = OfficeAcousticsFilter(
         sample_rate=target_sample_rate,
@@ -969,7 +1234,14 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
 
     is_hindi = is_indic_text(clean_text) or (language_code and language_code.startswith("hi"))
 
+    tts_state: Dict = {}
+
     async def _raw_chunk_generator():
+        # Cartesia is the platform voice: it also speaks for agents that saved an Edge voice (same gender)
+        if cartesia_primary() and (not agent_voice or agent_voice[0] in ("edge", "cartesia")):
+            async for chunk in _cartesia_chunks(clean_text, voice_id, target_sample_rate, language_code, state=tts_state):
+                yield chunk
+            return
         if agent_voice:
             async for chunk in _agent_voice_chunks(clean_text, voice_id, target_sample_rate, language_code):
                 yield chunk
@@ -1058,11 +1330,16 @@ async def stream_synthesize_pcm(text: str, target_sample_rate: int = 8000, langu
                 collected_chunks.append(tail_chunk)
             yield tail_chunk
 
+    # Audio Edge spoke in Cartesia's place is not kept under Cartesia's cache key
+    if tts_state.get("fallback"):
+        can_cache = False
     if can_cache and collected_chunks:
         _AUDIO_CHUNK_CACHE[cache_key] = collected_chunks
         _AUDIO_CHUNK_CACHE.move_to_end(cache_key)
         while len(_AUDIO_CHUNK_CACHE) > MAX_TTS_CACHE_ENTRIES:
             _AUDIO_CHUNK_CACHE.popitem(last=False)
+        if warming and (_SARVAM_SPOKE.get() or {}).get("ok"):
+            save_static_clip(cache_key, b"".join(collected_chunks))
 
 
 async def generate_speech(text: str, voice_name: Optional[str] = None) -> bytes:
@@ -1075,6 +1352,12 @@ async def generate_speech(text: str, voice_name: Optional[str] = None) -> bytes:
         clean_text = "Hello from Cloud Intellect."
 
     engine = getattr(settings, "TTS_ENGINE", "edge-tts").lower()
+
+    # 0. Cartesia
+    if cartesia_primary():
+        audio = await generate_cartesia_mp3(clean_text)
+        if audio:
+            return audio
 
     # 1. Edge-TTS (Default for dev & production: en-IN-NeerjaNeural)
     if engine in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):
@@ -1178,12 +1461,21 @@ async def _generate_edge_tts_speech(text: str, voice_name: str) -> bytes:
     if cache_key in _PREVIEW_MP3_CACHE:
         _PREVIEW_MP3_CACHE.move_to_end(cache_key)
         return _PREVIEW_MP3_CACHE[cache_key]
-    communicate = edge_tts.Communicate(text, voice_name)
-    audio_data = bytearray()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            audio_data.extend(chunk["data"])
-    result = bytes(audio_data)
+    result = b""
+    for attempt in range(3):  # same empty-answer retry as the live stream above
+        audio_data = bytearray()
+        try:
+            async for chunk in edge_tts.Communicate(text, voice_name).stream():
+                if chunk["type"] == "audio":
+                    audio_data.extend(chunk["data"])
+        except Exception as e:
+            if attempt == 2:
+                raise
+            print(f"[TTSEngine] Edge-TTS retry {attempt + 1}: {e}")
+        result = bytes(audio_data)
+        if result:
+            break
+        await asyncio.sleep(0.25 * (attempt + 1))
     if result:
         _PREVIEW_MP3_CACHE[cache_key] = result
         if len(_PREVIEW_MP3_CACHE) > MAX_PREVIEW_MP3_CACHE:
@@ -1223,7 +1515,7 @@ async def stream_edge_tts_mp3(text: str, voice_name: Optional[str] = None):
 def set_runtime_tts_engine(engine_name: str) -> str:
     """Dynamically toggle between edge-tts (NeerjaNeural), sarvam, and elevenlabs at runtime."""
     normalized = engine_name.strip().lower()
-    if normalized in ("sarvam", "edge-tts", "elevenlabs"):
+    if normalized in ("sarvam", "edge-tts", "elevenlabs", "cartesia"):
         settings.TTS_ENGINE = normalized
         _AUDIO_CHUNK_CACHE.clear()
         if settings.REDIS_URL:
@@ -1263,6 +1555,12 @@ async def preview_voice_speech(
     """Generates speech specifically formatted for audio preview in browser."""
     clean_text = clean_text_for_speech(text) or "Hello! I am your AI conversational agent."
     eng = (voice_engine or getattr(settings, "TTS_ENGINE", "edge-tts")).lower().strip()
+
+    # Cartesia: asked for by name, or the platform voice previewing a default/Edge voice
+    if eng == "cartesia" or (cartesia_primary() and not voice_engine):
+        audio = await generate_cartesia_mp3(clean_text, voice_id=voice_id, language_code=language)
+        if audio:
+            return audio
 
     # 0. Edge-TTS (Primary for dev & production: en-IN-NeerjaNeural)
     if eng in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):

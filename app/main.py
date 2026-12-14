@@ -92,6 +92,16 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"⚠️ Redis Semantic Cache startup warning: {e}")
 
+    # Credits ledger, Razorpay orders and password links: created if missing, so a fresh database works
+    # (init_database() is not run at startup, and call billing writes the ledger in the same transaction)
+    try:
+        from app.db.models import CreditTransaction, CreditOrder, PasswordLink
+        from app.db.session import sync_engine
+        for _model in (CreditTransaction, CreditOrder, PasswordLink):
+            await asyncio.to_thread(_model.__table__.create, bind=sync_engine, checkfirst=True)
+    except Exception as e:
+        print(f"⚠️ Credits / password link tables startup warning: {e}")
+
     # Launch continuous heartbeat task
     # CRM integration: queue table + dial worker (places CRM-requested calls over RP Digital)
     try:
@@ -123,7 +133,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"⚠️ Multi-SIP client startup error: {e}")
 
-    if settings.TTS_ENGINE.lower() in ("edge-tts", "edgetts", "microsoft"):
+    if settings.TTS_ENGINE.lower() == "cartesia":
+        tts_voice = f"{settings.CARTESIA_MODEL}, a counselor voice per language, Edge-TTS fallback"
+    elif settings.TTS_ENGINE.lower() in ("edge-tts", "edgetts", "microsoft"):
         tts_voice = f"{settings.EDGE_TTS_VOICE_EN} / {settings.EDGE_TTS_VOICE_HI}"
     elif settings.TTS_ENGINE.lower() == "sarvam":
         tts_voice = f"{settings.SARVAM_SPEAKER} ({settings.SARVAM_MODEL})"
@@ -165,7 +177,11 @@ app = FastAPI(
     title=settings.PROJECT_NAME,
     description="Enterprise Multi-Tenant AI Voice Agent Platform (Exotel + Deepgram + Groq) — Whitelabel & Reseller Ready",
     version="2.2.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    # The interactive API docs list every endpoint; keep them for development only.
+    docs_url=None if settings.IS_PRODUCTION else "/docs",
+    redoc_url=None if settings.IS_PRODUCTION else "/redoc",
+    openapi_url=None if settings.IS_PRODUCTION else "/openapi.json",
 )
 
 origins = [o.strip() for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()]
@@ -186,6 +202,16 @@ else:
         allow_headers=["*"],
     )
 
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Baseline browser hardening on every response: no MIME sniffing, no framing of the dashboard by other sites
+    (clickjacking), and no full URLs (which can carry password-link tokens) leaked in the Referer header."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 # -----------------------------------------------------------------------------

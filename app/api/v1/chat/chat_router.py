@@ -87,11 +87,17 @@ class BrochureDispatchRequest(BaseModel):
 # -----------------------------------------------------------------------------
 # Helper Functions
 # -----------------------------------------------------------------------------
+# Public endpoints take a tenant id from anyone: reject junk (huge or odd strings) before it reaches the DB or caches
+_TENANT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,63}$")
+
+
 def _require_chat_tenant(raw: Optional[str]) -> str:
     """Tenant for a public chat request: the one named, else DEFAULT_TENANT_ID. Never guesses a pilot tenant."""
     tid = normalize_tenant_id(raw)
     if not tid:
         raise HTTPException(status_code=400, detail="tenant_id is required.")
+    if not _TENANT_ID_RE.match(tid):
+        raise HTTPException(status_code=404, detail="Unknown tenant.")
     return tid
 
 
@@ -244,12 +250,13 @@ async def start_chat(req: ChatStartRequest, request: Request):
     await asyncio.to_thread(require_feature, _require_chat_tenant(req.tenant_id), "chat_widget")
     try:
         tenant_id = _require_chat_tenant(req.tenant_id)
-        config = load_tenant_config(tenant_id, agent_id=req.agent_id) or {}
-        b_name, advisor = _get_business_info(tenant_id, config)
+        # DB / Redis work runs in a worker thread: on the event loop it froze every live call (load test, Dec 11)
+        config = await asyncio.to_thread(load_tenant_config, tenant_id, req.agent_id) or {}
+        b_name, advisor = await asyncio.to_thread(_get_business_info, tenant_id, config)
         lang = req.language or "hi-IN"
         session_id = f"chat_{uuid.uuid4().hex}"
 
-        greeting = _get_greeting(tenant_id, config, lang)
+        greeting = await asyncio.to_thread(_get_greeting, tenant_id, config, lang)
         sess_data = {
             "session_id": session_id,
             "tenant_id": tenant_id,
@@ -265,7 +272,7 @@ async def start_chat(req: ChatStartRequest, request: Request):
             "escalate": False,
             "created_at": time.time()
         }
-        save_session(session_id, sess_data, ttl=7200)
+        await asyncio.to_thread(save_session, session_id, sess_data, 7200)
 
         return {
             "status": "success",
@@ -304,10 +311,10 @@ async def send_chat_message(req: ChatMessageRequest, request: Request = None):
         if not clean_msg:
             raise HTTPException(status_code=400, detail="Message text is required.")
 
-        sess = _get_or_create_chat_session(req.session_id, tenant_id, req.language, agent_id=req.agent_id)
+        sess = await asyncio.to_thread(_get_or_create_chat_session, req.session_id, tenant_id, req.language, req.agent_id)
         session_id = sess["session_id"]
-        config = sess.get("config") or load_tenant_config(tenant_id, agent_id=req.agent_id or sess.get("agent_id")) or {}
-        b_name, advisor = _get_business_info(tenant_id, config)
+        config = sess.get("config") or await asyncio.to_thread(load_tenant_config, tenant_id, req.agent_id or sess.get("agent_id")) or {}
+        b_name, advisor = await asyncio.to_thread(_get_business_info, tenant_id, config)
 
         if req.language:
             sess["language"] = req.language
@@ -351,7 +358,7 @@ async def send_chat_message(req: ChatMessageRequest, request: Request = None):
         elif detect_brochure_intent(clean_msg):
             ph, em = _allowed_brochure_destinations(clean_msg)
             rules = config.get("business_rules", {})
-            b_url = get_tenant_brochure_url(tenant_id)
+            b_url = await asyncio.to_thread(get_tenant_brochure_url, tenant_id)
 
             if ph:
                 asyncio.create_task(
@@ -462,10 +469,10 @@ async def stream_chat_message(req: ChatMessageRequest, request: Request):
     if not clean_msg:
         raise HTTPException(status_code=400, detail="Message text is required.")
 
-    sess = _get_or_create_chat_session(req.session_id, tenant_id, req.language)
+    sess = await asyncio.to_thread(_get_or_create_chat_session, req.session_id, tenant_id, req.language)
     session_id = sess["session_id"]
-    config = sess.get("config") or load_tenant_config(tenant_id) or {}
-    b_name, advisor = _get_business_info(tenant_id, config)
+    config = sess.get("config") or await asyncio.to_thread(load_tenant_config, tenant_id) or {}
+    b_name, advisor = await asyncio.to_thread(_get_business_info, tenant_id, config)
     curr_lang = sess.get("language", "hi-IN")
     esc_number = config.get("escalation_number") or get_current_escalation_number()
 
@@ -502,7 +509,7 @@ async def stream_chat_message(req: ChatMessageRequest, request: Request):
         if detect_brochure_intent(clean_msg):
             ph, em = _allowed_brochure_destinations(clean_msg)
             rules = config.get("business_rules", {})
-            b_url = get_tenant_brochure_url(tenant_id)
+            b_url = await asyncio.to_thread(get_tenant_brochure_url, tenant_id)
 
             if ph:
                 asyncio.create_task(
@@ -564,7 +571,7 @@ async def stream_chat_message(req: ChatMessageRequest, request: Request):
         # Streaming LLM tokens
         full_reply = ""
         try:
-            async for chunk in call_llm_stream(sess, clean_msg):
+            async for chunk in call_llm_stream(sess, clean_msg, spoken=False):
                 if chunk:
                     full_reply += (" " + chunk) if full_reply else chunk
                     yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
@@ -591,11 +598,11 @@ async def get_chat_history(
     Anonymous visitors may read only their own server-issued web chat session;
     any other session (e.g. WhatsApp) requires a tenant credential for its workspace.
     """
-    sess = get_session(session_id)
+    sess = await asyncio.to_thread(get_session, session_id)
     is_public_id = bool(_PUBLIC_CHAT_SESSION_RE.match(session_id or ""))
     sess_tid = (sess or {}).get("tenant_id")
     allowed = bool(sess) and (
-        (auth and sess_tid and verify_tenant_access(sess_tid, auth))
+        (auth and sess_tid and await asyncio.to_thread(verify_tenant_access, sess_tid, auth))
         or (not auth and is_public_id)
     )
     if not allowed:
@@ -623,10 +630,10 @@ async def clear_chat_history(session_id: Optional[str] = None, req: Optional[Cha
     if not _PUBLIC_CHAT_SESSION_RE.match(sid):
         raise HTTPException(status_code=400, detail="Invalid session_id.")
 
-    sess = get_session(sid)
+    sess = await asyncio.to_thread(get_session, sid)
     if sess:
         tenant_id = sess.get("tenant_id") or settings.DEFAULT_TENANT_ID
-        cfg = sess.get("config") or load_tenant_config(tenant_id) or {}
+        cfg = sess.get("config") or await asyncio.to_thread(load_tenant_config, tenant_id) or {}
         greeting = _get_greeting(tenant_id, cfg, sess.get("language", "hi-IN"))
         sess["history"] = [{"role": "assistant", "content": greeting}]
         sess["turn_index"] = 1
@@ -638,12 +645,19 @@ async def clear_chat_history(session_id: Optional[str] = None, req: Optional[Cha
 
 
 @router.get("/widget-config/{tenant_id}")
-async def get_widget_config(tenant_id: str):
+async def get_widget_config(tenant_id: str, request: Request):
     """
     Returns public metadata to initialize an embeddable website chat bubble widget.
     Includes branding, agent identity, greeting, and escalation contacts.
+    Public and unauthenticated: rate-limited per visitor, and the DB lookup runs off the event loop
+    (a flood of made-up tenant ids froze the whole server, live calls included, in the Dec 11 load test).
     """
-    tid = normalize_tenant_id(tenant_id)
+    rate_limit_request(request, "widget_config", limit=120, window_seconds=60)
+    tid = _require_chat_tenant(tenant_id)
+    return await asyncio.to_thread(_widget_config_payload, tid)
+
+
+def _widget_config_payload(tid: str) -> Dict[str, Any]:
     cfg = load_tenant_config(tid) or {}
     b_name, advisor = _get_business_info(tid, cfg)
     esc_number = cfg.get("escalation_number") or get_current_escalation_number()
@@ -710,7 +724,7 @@ async def send_brochure_api(
     )
 
     if req.session_id:
-        sess = get_session(req.session_id)
+        sess = await asyncio.to_thread(get_session, req.session_id)
         if sess:
             channel_label = "WhatsApp" if clean_ch == "whatsapp" else "Email"
             note = f"Official brochure dispatched via {channel_label} to {dest}."
@@ -727,11 +741,16 @@ async def send_brochure_api(
 
 
 @router.get("/brochure-info")
-async def get_brochure_info(tenant_id: Optional[str] = None):
+async def get_brochure_info(request: Request, tenant_id: Optional[str] = None):
     """
     Returns brochure metadata and download link for widgets and frontend embeds.
     """
+    rate_limit_request(request, "brochure_info", limit=120, window_seconds=60)
     tid = _require_chat_tenant(tenant_id)
+    return await asyncio.to_thread(_brochure_info_payload, tid)
+
+
+def _brochure_info_payload(tid: str) -> Dict[str, Any]:
     cfg = load_tenant_config(tid) or {}
     rules = cfg.get("business_rules", {})
     b_name = cfg.get("business_name") or "Cloud Intellect"

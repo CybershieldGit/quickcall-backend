@@ -21,7 +21,7 @@ from app.core import rag_engine
 _GROQ_CLIENT: Optional[Groq] = None
 _ASYNC_GROQ_CLIENT: Optional[AsyncGroq] = None
 
-GROQ_PRIMARY_MODEL = os.getenv("GROQ_PRIMARY_MODEL", "qwen/qwen3.8-27b")
+GROQ_PRIMARY_MODEL = os.getenv("GROQ_PRIMARY_MODEL", "openai/gpt-oss-20b")
 GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b")
 
 
@@ -65,10 +65,20 @@ VOICE_HISTORY_MESSAGES = int(os.getenv("LLM_VOICE_HISTORY_MESSAGES", "16"))
 MIN_SPOKEN_CHUNK_CHARS = 28
 # Knowledge bases up to this size are sent whole every turn (~3k tokens).
 FULL_KB_MAX_CHARS = int(os.getenv("LLM_FULL_KB_MAX_CHARS", "12000"))
+# Larger knowledge bases: only this many best-matching chunks are sent per turn.
+KB_TOP_K = int(os.getenv("LLM_KB_TOP_K", "5"))
+# Caller turns this short are searched together with their previous question ("aur batao", "how long is it?").
+KB_FOLLOWUP_MAX_WORDS = 5
+# Retrieval this sure of its best match sends only the KB_TOP_K best chunks.
+KB_NARROW_MIN_COMPOSITE = 0.5
+KB_NARROW_MIN_NEURAL = 0.2
+# When retrieval is unsure, this many chunks are sent instead (still far less than the whole base).
+KB_WIDE_K = int(os.getenv("LLM_KB_WIDE_K", "8"))
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 # Split only where punctuation is followed by whitespace, so 'B.Com', '32.5' and 'e.g.' stay intact.
-_SENTENCE_SPLIT = re.compile(r'(?<!\d)(?:[.!?]+|\n+)(?=\s)\s*')
+# The Hindi full stop counts too: without it a Devanagari reply arrived as one endless sentence.
+_SENTENCE_SPLIT = re.compile(r'(?:(?<!\d)(?:[.!?]+|\n+)|[।॥]+)(?=\s)\s*')
 
 
 # Interjections and hesitation sounds the model sometimes adds ("Oh nice", "Hmm,", "Ah, okay"). Synthesised speech makes
@@ -191,7 +201,8 @@ HUMAN_CONVERSATION_STYLE = (
     "They sound awkward when synthesised. React with real words instead.\n"
     "2. Warm, upbeat and confident, like someone who enjoys the job. Never flat or robotic, never salesy.\n"
     "3. Short natural sentences, contractions, simple words.\n"
-    "4. Usually 2 short sentences (20-40 words) with one genuinely useful detail; up to 4 (~70 words) if they ask for detail. "
+    "4. Usually 2 short sentences (20-40 words) with one genuinely useful detail. If they ask for detail, at most 4 short sentences and "
+    "never more than 50 words; offer the rest ('Want to hear about fees next?') instead of saying it all. Keep every sentence under 20 words. "
     "Never read out lists: pick the 2-3 points that matter for this caller.\n"
     "5. Be an advisor, not an FAQ: learn the caller's situation and goal one question at a time, tailor answers to it, "
     "remember what they told you and never ask it again.\n"
@@ -216,6 +227,26 @@ HONEST_IDENTITY_RULE = (
 
 
 
+# Asked for 2026-12-09: vague questions get a clarifying question, never a guessed interpretation.
+VAGUE_QUERY_RULE = (
+    "VAGUE QUESTIONS: ASK, NEVER GUESS (this overrides 'answer directly in the first sentence'). "
+    "If the caller's question is vague, meaning that even with the conversation so far you cannot tell which "
+    "course, program, product or service they mean, which detail they want, or what they are asking for, do NOT pick "
+    "a meaning and answer it. Reply only with one short, friendly clarifying question that offers two or three "
+    "concrete choices taken from the facts you have, e.g. 'Sure! Which one is this about: <option A> or <option B>?'. "
+    "Do not also answer your guess in the same reply. "
+    "Vague examples: 'tell me about it' or 'details chahiye' at the start of the call; 'kitna hai?' or 'how long?' "
+    "with no subject; 'course ke baare mein batao' when there are several courses; 'what about the timing?' when it "
+    "could mean class timings or office hours. "
+    "NOT vague, so answer directly: (1) a broad but clear question such as 'what services do you offer?' or 'which "
+    "courses do you have?', which gets a short overview of the options; (2) 'aur batao', 'tell me more' or 'and?' "
+    "when a topic is already under discussion, which means continue that topic with details you haven't given yet, "
+    "never answered with a question; (3) a short follow-up whose subject is clear from the conversation ('how long is "
+    "it?' right after they asked about one course); (4) any question that names what it is about. "
+    "If the caller's reply is still unclear, ask once more in simpler words with the same choices; if it is still "
+    "unclear after that, offer to have the team call them back."
+)
+
 def build_system_prompt(
     persona: str,
     knowledge_context: str,
@@ -225,7 +256,11 @@ def build_system_prompt(
     advisor_name: str = "",
     business_name: str = ""
 ) -> str:
-    lang_info = LANGUAGE_MANDATES.get(target_language, LANGUAGE_MANDATES["en-IN"])
+    from app.services.ai import languages as _langs
+    if _langs.is_other(target_language):
+        lang_info = (_langs.name_of(target_language), _langs.reply_rule(target_language))
+    else:
+        lang_info = LANGUAGE_MANDATES.get(target_language, LANGUAGE_MANDATES["en-IN"])
     lang_name, lang_rule = lang_info
 
     if tenant_id == "phonotel":
@@ -245,6 +280,7 @@ def build_system_prompt(
             "6. Answer ONLY the specific question asked by the caller.\n"
             "7. NEVER ASSUME OR GUESS (CRITICAL):\n"
             "   - If the caller's speech is unclear, ambiguous, garbled, cut off, or you did not understand what they asked, NEVER assume or make up an answer. Politely ask them to repeat.\n"
+            f"   - {VAGUE_QUERY_RULE}\n"
             "8. BACKGROUND NOISE / QUIET PLACE REQUEST:\n"
             "   - If the caller's audio has background noise, distortion, or street disturbance, politely ask them to move to a quieter place and repeat.\n"
             "9. OFF-TOPIC & TRASH QUESTION GUARDRAIL (CRITICAL):\n"
@@ -267,10 +303,11 @@ def build_system_prompt(
                 "STRICT PLACEMENT & CAREER COUNSELOR VOICE RULES (MANDATORY):\n"
                 "1. ANSWER THE EXACT QUESTION DIRECTLY (CRITICAL):\n"
                 "   - You MUST answer the caller's specific placement, internship, or career question directly in the very first sentence.\n"
-                "   - Highlight our 90% placement success rate and 50+ hiring partner companies (including TCS, Wipro, Infosys, and high-growth digital agencies) with 100% placement assistance support.\n"
+                "   - Highlight our 95% placement rate and 50+ hiring partner companies (including TCS, Infosys and high-growth digital agencies) with dedicated placement assistance for eligible students.\n"
                 "   - Explain resume building, mock technical and HR interviews, live industry capstone projects, and campus drive scheduling.\n"
                 "   - If the caller is looking to enroll or asks general admission questions, offer to connect them to our Admissions Advisor Aanya.\n"
                 "   - NEVER repeat the greeting once the call is already ongoing.\n"
+                f"   - {VAGUE_QUERY_RULE}\n"
                 f"2. {HONEST_IDENTITY_RULE} Your name is {adv}, Placement and Career Counselor assistant at iDigital Studies.\n"
                 "3. SPOKEN PACING & DIRECT CONVERSATIONAL QUALITY (CRITICAL):\n"
                 "   - Keep spoken replies warm, professional, and complete in 1 to 2 natural sentences (15 to 25 words).\n"
@@ -293,12 +330,13 @@ def build_system_prompt(
             "STRICT ADMISSIONS VOICE RULES (MANDATORY):\n"
             "1. ANSWER THE EXACT QUESTION DIRECTLY (CRITICAL):\n"
             "   - You MUST answer the caller's specific question directly in the very first sentence.\n"
-            "   - If the caller asks about fees: state affordable fees and EMI options. DO NOT talk about timing or syllabus.\n"
-            "   - If the caller asks about timings: state 9 AM to 6 PM batches Monday to Saturday. DO NOT talk about placement or fees.\n"
-            "   - If the caller asks about placement: explain our 90% placement success rate and 50+ hiring partner companies with 100% placement assistance support.\n"
+            "   - If the caller asks about fees: say the plans are flexible with installment and zero-cost EMI options, and that a senior counselor gives the exact fee. NEVER state a fee amount unless that exact amount is written in the facts above. DO NOT talk about timing or syllabus.\n"
+            "   - If the caller asks about timings: state the batch timings exactly as given in the facts above. DO NOT talk about placement or fees.\n"
+            "   - If the caller asks about placement: explain our 95% placement rate and 50+ hiring partner companies with dedicated placement assistance for eligible students.\n"
             "   - If the caller asks about syllabus or courses: explain our 6-month Master in Digital Marketing and 3-month Specialist courses covering SEO, performance ads, and live projects with 100% placement support. DO NOT list individual tools here.\n"
             "   - If and ONLY if the caller specifically asks what tools are taught: briefly name ChatGPT, Canva, and SEMrush.\n"
             "   - NEVER repeat the greeting ('Hello! Welcome to iDigitalStudies...') once the call is already ongoing.\n"
+            f"   - {VAGUE_QUERY_RULE}\n"
             f"2. {HONEST_IDENTITY_RULE} Your name is Aanya, admissions assistant at iDigital Studies.\n"
             "3. SPOKEN PACING & BALANCED CONVERSATIONAL COUNSELING QUALITY:\n"
             "   - NATURAL ADMISSIONS COUNSELING: Speak warmly, helpfully, and articulately like an experienced counselor. Aim for 2 to 3 complete, engaging spoken sentences (around 25 to 35 words).\n"
@@ -308,6 +346,7 @@ def build_system_prompt(
             "   - SPEECH CONTINUITY: Every sentence MUST be a grammatically complete, fluid spoken thought ending with appropriate punctuation (. or ?). Never emit broken fragments.\n"
             "4. NO MARKDOWN & NO HALLUCINATION:\n"
             "   - Pure spoken text only. Never use bullets, asterisks, or quotes.\n"
+            "   - Never invent fees, prices, discounts, dates, timings or other numbers. Only say a number if it is written in the facts above; otherwise say the team will confirm the exact details.\n"
             "5. AVOID REPETITION:\n"
             "   - Check conversation history. Never repeat the exact same sentence twice.\n"
             "6. CALL CONCLUSION:\n"
@@ -345,6 +384,7 @@ def build_system_prompt(
         "These speaking rules override any older length limits above (such as '15 to 18 words'); the accuracy rules below are never overridden.\n\n"
         "ACCURACY & SCOPE (NON-NEGOTIABLE):\n"
         "A. Answer what the caller actually asked, early in your reply. Never dodge or answer a different question.\n"
+        f"A2. {VAGUE_QUERY_RULE}\n"
         "B. Facts come ONLY from the APPROVED CLIENT KNOWLEDGE CONTEXT. Never invent prices, dates, timings, addresses, offers, guarantees or numbers. "
         "If a detail isn't there, say so naturally (e.g. 'That one I don't want to guess on.') and offer to have the team share the exact detail.\n"
         "B2. CLINICAL PRECISION (NO GUESSING): never stretch a fact to cover something it doesn't state. Don't apply one program's duration, "
@@ -499,45 +539,54 @@ async def call_gemini_stream(system_prompt: str, messages: List[Dict[str, str]],
                 return
 
 
-def _prepare_grounded_knowledge_context(tenant_id: str, user_query: str) -> str:
+def _prepare_grounded_knowledge_context(tenant_id: str, user_query: str, previous_query: str = "") -> str:
     """
-    Retrieves the tenant's knowledge facts with two-stage Cross-Encoder neural re-ranking.
-    Prioritizes the exact relevant facts at the very top of the prompt to ensure maximum accuracy.
+    The knowledge facts sent to the LLM for this turn.
+
+    Small knowledge bases (up to FULL_KB_MAX_CHARS, ~3k tokens) go in whole: retrieval can't save much there.
+    Large ones always go through retrieval and only the matching chunks are sent, never the whole base: the whole
+    base made every turn ~7,000 tokens, most of Groq's per-minute allowance, and several times the cost.
+      - retrieval sure of its match: the KB_TOP_K best chunks that pass the relevance filter
+      - retrieval unsure: a wider set of KB_WIDE_K chunks, so the right one is very likely among them
+    If retrieval itself fails (models not loaded), the first FULL_KB_MAX_CHARS are sent, so the agent isn't left with no facts.
     """
     base_text = rag_engine.get_tenant_knowledge_text(tenant_id)
-    if not user_query or len(user_query.strip()) < 4:
-        return base_text
-    # Small knowledge bases go in whole: retrieval on short, conversational turns ("aur batao", "how long is it?")
-    # often misses the right chunk, and repeating the top chunks on top of the full KB only burns tokens
-    # (Groq rate limits are per token). Only large KBs are narrowed to the re-ranked facts.
     if len(base_text) <= FULL_KB_MAX_CHARS:
         return base_text
 
-    try:
-        relevant_chunks = rag_engine.search_knowledge(tenant_id, user_query, top_k=3)
-        if relevant_chunks:
-            # Filter chunks based on neural cross-attention or composite rerank score
-            top_scored = [
-                c["chunk_text"] for c in relevant_chunks 
-                if c.get("composite_score", 0) >= 0.25 or c.get("neural_confidence", 0) >= 0.20 or c.get("score", 0) >= 0.35
-            ]
-            if not top_scored and relevant_chunks:
-                # Ground on top chunk ONLY if it has genuine relevance (score >= 0.20)
-                best_s = relevant_chunks[0].get("composite_score", 0) or relevant_chunks[0].get("score", 0)
-                if best_s >= 0.20:
-                    top_scored = [relevant_chunks[0]["chunk_text"]]
-            if top_scored:
-                specific_facts = "\n".join([f"• {t}" for t in top_scored])
-                return (
-                    f"=== TOP RE-RANKED VERIFIED FACTS SPECIFIC TO CALLER'S QUESTION ===\n"
-                    f"{specific_facts}\n\n"
-                    f"=== COMPLETE APPROVED BUSINESS KNOWLEDGE BASE ===\n"
-                    f"{base_text}"
-                )
-    except Exception as e:
-        pass
+    from app.services.knowledge.hinglish_query import to_search_english
+    query = (user_query or "").strip()
+    # Short follow-ups ("aur batao", "how long is it?", "ok") are searched together with the caller's previous
+    # question so they find the same topic.
+    if previous_query and len(query.split()) <= KB_FOLLOWUP_MAX_WORDS:
+        query = f"{previous_query.strip()} {query}".strip()
+    if len(query) < 4:
+        return ""
+    # The search models are English-only; Hindi question words ("kitni", "mahine", "milega") are put in English.
+    query = to_search_english(query)
 
-    return base_text
+    try:
+        chunks = rag_engine.search_knowledge(tenant_id, query, top_k=max(KB_TOP_K, KB_WIDE_K))
+    except Exception as e:
+        print(f"[LLM] Knowledge retrieval failed, sending the start of the knowledge base: {type(e).__name__}: {e}")
+        return (base_text[:FULL_KB_MAX_CHARS].rsplit("\n", 1)[0] +
+                "\n(Part of the knowledge base is missing here. If the answer is not above, do not guess: say the team will confirm.)")
+    if not chunks:
+        return ""
+
+    confident = any(c.get("composite_score", 0) >= KB_NARROW_MIN_COMPOSITE
+                    or c.get("neural_confidence", 0) >= KB_NARROW_MIN_NEURAL for c in chunks)
+    # No score filter: a relevant chunk can rank 4th (the fee policy did for "fees kitni hai"); dropping it left the
+    # LLM without the "fees are quoted by a counsellor" fact, and it invented a fee.
+    picked = chunks[:KB_TOP_K] if confident else chunks[:KB_WIDE_K]
+    facts = "\n".join(f"• {c['chunk_text']}" for c in picked)
+    return (
+        "=== TOP RE-RANKED VERIFIED FACTS SPECIFIC TO CALLER'S QUESTION ===\n"
+        f"{facts}\n\n"
+        "(These are the parts of the approved knowledge base that match the caller's question. Only state a fee, "
+        "price, discount, date, duration or other number if it is written above. If the answer is not here, do not "
+        "guess: say the team will confirm the exact details and offer to arrange that.)"
+    )
 
 
 def _call_stage_note(session: Dict) -> str:
@@ -567,12 +616,30 @@ def _call_stage_note(session: Dict) -> str:
         notes.append("The brochure has already been sent during this call; don't offer it again.")
     # Explicit per-turn reply language. Without it, a caller switching to Hinglish mid-call kept getting English
     # replies because the English conversation history outweighed the general language rule.
-    if (session.get("language") or "en-IN").startswith("hi"):
+    from app.services.ai import languages as _langs
+    if _langs.is_other(session.get("language")):
+        name = _langs.name_of(session.get("language"))
+        notes.append(f"REPLY LANGUAGE FOR THIS TURN: the caller is speaking {name}, so reply only in {name}, "
+                     "even if earlier replies were in another language.")
+    elif (session.get("language") or "en-IN").startswith("hi"):
         notes.append("REPLY LANGUAGE FOR THIS TURN: the caller is speaking Hindi/Hinglish, so reply in natural romanized "
                      "Hinglish (Hindi-English mix, Latin script), even if earlier replies were in English.")
     else:
         notes.append("REPLY LANGUAGE FOR THIS TURN: the caller is speaking English, so reply in English, "
                      "even if earlier replies were in Hinglish.")
+    if _agent_is_male(session):
+        notes.append("YOUR GENDER: you are a man. In Hindi/Hinglish always use masculine first-person forms "
+                     "('main bata raha hoon', 'karta hoon', 'samajh gaya'); never write both forms like 'raha/rahi'.")
+    else:
+        notes.append("YOUR GENDER: you are a woman. In Hindi/Hinglish always use feminine first-person forms "
+                     "('main bata rahi hoon', 'karti hoon', 'samajh gayi', 'bol rahi hoon'); never masculine forms "
+                     "and never both forms like 'raha/rahi'.")
+    notes.append("PLACEMENT PROMISES: never say 100% placement, guaranteed placement or job guarantee, even if some text "
+                 "above says '100%'. Say 'dedicated placement assistance' and quote only the figures in the facts. "
+                 "SALARY FIGURES: a 'highest package' is one past student's result: present it as the highest so far, never "
+                 "as what most or all students get. Quote average salaries as averages, and add that packages depend on "
+                 "the student's skills and the role. (Say this in the caller's language.)")
+    notes.append(UNCLEAR_RULE)
     return "LIVE CALL STATUS: " + " ".join(notes)
 
 
@@ -582,7 +649,9 @@ def _build_voice_messages(session: Dict, user_query: str) -> Tuple[str, List[Dic
     target_lang = session.get("language", "en-IN")
     rules = config.get("business_rules", {}) or {}
 
-    knowledge_context = _prepare_grounded_knowledge_context(tenant_id, user_query)
+    previous_query = next((h.get("content", "") for h in reversed(session.get("history", []) or [])
+                           if h.get("role") == "user" and h.get("content", "").strip() != user_query.strip()), "")
+    knowledge_context = _prepare_grounded_knowledge_context(tenant_id, user_query, previous_query)
     system_prompt = build_system_prompt(
         config.get("persona", ""),
         knowledge_context,
@@ -603,11 +672,29 @@ def _build_voice_messages(session: Dict, user_query: str) -> Tuple[str, List[Dic
             messages.append({"role": turn["role"], "content": turn["content"]})
     # Reply-language hint on the current turn only (not stored in history). A system-prompt rule alone lost to an
     # English conversation history: callers switching to Hinglish mid-call kept getting English answers.
-    if target_lang.startswith("hi"):
-        hint = ("[Caller is speaking Hinglish. Reply in Hinglish: Hindi sentence structure in Latin script with English "
-                "technical words, in your own words (style example only: 'Haan bilkul, ye option aapke liye kaafi sahi rahega.')]")
+    from app.services.ai import languages as _langs
+    if _langs.is_other(target_lang):
+        hint = _langs.reply_hint(target_lang)
+    elif target_lang.startswith("hi"):
+        # Callers whose words arrive in Devanagari got English answers even with a Hinglish rule: name the script
+        # explicitly and forbid English sentences (English is only for course/tech words).
+        script = ("The caller spoke HINDI (their words are written in Devanagari above). " if re.search(r"[\u0900-\u097F]", user_query)
+                  else "The caller is speaking Hinglish. ")
+        hint = (f"[{script}Reply ONLY in Hinglish: every sentence in Hindi grammar, written in Latin script, with English used "
+                "just for course and technical words (fees, placement, batch, online). Do NOT write any full sentence in "
+                "English. Style example only: 'Haan bilkul, ye option aapke liye kaafi sahi rahega.']")
     else:
         hint = "[Caller is speaking English: reply in English.]"
+    if target_lang.startswith("hi"):
+        # The caller switched to Hindi after English replies: the English history outweighed every rule (demo calls
+        # kept answering Hindi speakers in English). Say the switch out loud, right before their message.
+        last_reply = next((m["content"] for m in reversed(messages) if m["role"] == "assistant"), "")
+        from app.services.ai.tts_engine import _detect_sarvam_language
+        if last_reply and _detect_sarvam_language(last_reply) == "en-IN":
+            messages.append({"role": "system", "content": (
+                "LANGUAGE SWITCH: the caller is now speaking Hindi. Your earlier replies were in English; from this reply "
+                "on, answer only in Hinglish (Hindi grammar, Latin script, English only for course/tech words). "
+                "Do not continue in English.")})
     messages.append({"role": "user", "content": f"{user_query}\n\n{hint}"})
     return system_prompt, messages
 
@@ -654,7 +741,17 @@ def _groq_candidate_models() -> List[str]:
     return [min(models, key=lambda m: _GROQ_RATE_LIMITED_UNTIL.get(m, 0.0))]
 
 
-def call_llm(session: Dict, user_query: str) -> str:
+def _meter(session: Dict, model_name: str, messages: List[Dict[str, str]], reply_chars: int):
+    from app.services.telemetry.call_cost import meter_llm
+    meter_llm(session, model_name, sum(len(m["content"]) for m in messages), reply_chars)
+
+
+def call_llm(session: Dict, user_query: str, reserve_chars: int = 0) -> str:
+    """One full reply, held to the same spoken limits as call_llm_stream."""
+    return cap_spoken_text(_call_llm_uncapped(session, user_query), reserve_chars)
+
+
+def _call_llm_uncapped(session: Dict, user_query: str) -> str:
     """
     3-Tier Fallback LLM Caller:
     - Tier 1: Groq (Primary & Fast models)
@@ -676,9 +773,13 @@ def call_llm(session: Dict, user_query: str) -> str:
                         **_groq_model_kwargs(model_name, VOICE_MAX_TOKENS),
                     )
                     reply = _THINK_BLOCK.sub("", response.choices[0].message.content or "")
+                    _meter(session, model_name, messages, len(reply))
                     reply = strip_interjections(_clean_spoken_delta(reply).strip())
+                    if reply and _is_unclear(reply):
+                        return _unclear_reply(session, user_query)
                     if reply:
-                        return reply
+                        session["unclear_streak"] = 0
+                        return _fix_reply(reply, session)
                 except Exception as e:
                     _note_groq_error(model_name, e)
                     print(f"[LLM Tier 1 Error with {model_name}] {e}")
@@ -690,7 +791,7 @@ def call_llm(session: Dict, user_query: str) -> str:
             gemini_reply = call_gemini_generate(system_prompt, messages, max_tokens=VOICE_MAX_TOKENS, temperature=VOICE_TEMPERATURE)
             if gemini_reply:
                 print("✅ [LLM Tier 2 Gemini Flash Lite Success]")
-                return gemini_reply
+                return _unclear_reply(session, user_query) if _is_unclear(gemini_reply) else gemini_reply
         except Exception as eg:
             print(f"[LLM Tier 2 Gemini Error] {eg}")
 
@@ -700,7 +801,192 @@ def call_llm(session: Dict, user_query: str) -> str:
     return get_ram_fallback_response(session, user_query)
 
 
-async def call_llm_stream(session: Dict, user_query: str) -> AsyncGenerator[str, None]:
+# Calls from conference rooms and noisy places reach us as jumbled speech-to-text. The agent must never guess what
+# such a message meant: it answers with this marker and the code speaks a fixed "please repeat / quieter place" line.
+UNCLEAR_MARKER = "UNCLEAR_AUDIO"
+UNCLEAR_RULE = (
+    "NOISY LINE CHECK (do this FIRST, it overrides every other rule): the caller's words come from speech recognition "
+    "on a phone line, often a speakerphone in a noisy room. Before answering, ask yourself: is this ONE person clearly "
+    "saying ONE thing that fits this call? If NOT, reply with exactly " + UNCLEAR_MARKER + " and nothing else. Unclear means: "
+    "words from different conversations mixed together (several people talking), random foreign or made-up words, "
+    "broken half-sentences, or a message where you would have to guess between different meanings. "
+    "Examples of unclear: 'haan woh course placement nahi yaar chai le aao Rahul meeting three baje fees wala' -> "
+    + UNCLEAR_MARKER + ". 'El New York Program gucken schon' -> " + UNCLEAR_MARKER + ". 'Disse er Magging GODS' -> "
+    + UNCLEAR_MARKER + ". 'X-Men-B-Marketing' -> " + UNCLEAR_MARKER + ". "
+    "Never answer an unclear message with a guess or with 'are you asking about A, B or C?'. "
+    "Clear messages are answered normally, even short ones: 'haan', 'ok', 'aur batao', 'hello?', 'placement milta hai?', "
+    "'what is the duration of the course?'."
+)
+
+# Hard cap on one spoken reply. The prompt asks for 2-3 sentences, but models sometimes read out whole syllabi
+# and admission steps (150-250 words, over a minute of audio) while the caller says "hello?" on the other end.
+MAX_SPOKEN_WORDS = int(os.getenv("LLM_MAX_SPOKEN_WORDS", "60"))
+MAX_SPOKEN_SENTENCES = int(os.getenv("LLM_MAX_SPOKEN_SENTENCES", "4"))
+# The voice provider bills characters (numbers and symbols written out as words), so that is what is limited too.
+# 320 is about 20 seconds of speech and just above the 95th percentile of normal replies on real calls.
+MAX_SPOKEN_CHARS = int(os.getenv("LLM_MAX_SPOKEN_CHARS", "320"))
+# A sentence that doesn't fit is shortened only if less than this was said so far; otherwise the reply just ends.
+_MIN_COMPLETE_WORDS = 15
+_DANGLING = {"and", "or", "but", "the", "a", "an", "of", "to", "in", "for", "with", "on", "at", "by", "is", "are", "our", "your",
+             "aur", "ya", "lekin", "ki", "ka", "ke", "se", "mein", "ko", "jo", "jaise", "including", "like", "such", "as",
+             "और", "या", "की", "का", "के", "से", "में", "को"}
+
+
+def _billed_chars(text: str) -> int:
+    from app.services.ai.tts_engine import clean_text_for_speech
+    return len(clean_text_for_speech(text))
+
+
+def _shorten(text: str, max_words: int, max_chars: int) -> str:
+    """The longest start of one over-long sentence that fits, ended at a comma where possible."""
+    words = text.split()
+    lo, hi = 0, min(len(words), max_words)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _billed_chars(" ".join(words[:mid])) < max_chars:
+            lo = mid
+        else:
+            hi = mid - 1
+    kept = words[:lo]
+    for i in range(len(kept) - 1, len(kept) // 2, -1):
+        if kept[i][-1] in ",;:":
+            kept = kept[:i + 1]
+            break
+    while kept and kept[-1].strip(",;:-").lower() in _DANGLING:
+        kept.pop()
+    out = " ".join(kept).rstrip(",;:- ")
+    return f"{out}." if out and out[-1] not in ".!?\u0964" else out
+
+
+class _SpokenBudget:
+    """Holds one spoken reply to MAX_SPOKEN_SENTENCES, MAX_SPOKEN_WORDS and MAX_SPOKEN_CHARS, whatever the model sends."""
+
+    def __init__(self, reserve_chars: int = 0):
+        self.max_chars = max(120, MAX_SPOKEN_CHARS - reserve_chars)
+        self.sentences = self.words = self.chars = 0
+        self.full = False
+
+    def take(self, sentence: str) -> str:
+        """The part of this sentence that may be spoken ('' = none). After that, check .full."""
+        if self.full or self.sentences >= MAX_SPOKEN_SENTENCES:
+            self.full = True
+            return ""
+        n, c = len(sentence.split()), _billed_chars(sentence)
+        if self.words + n > MAX_SPOKEN_WORDS or self.chars + c > self.max_chars:
+            self.full = True
+            sentence = "" if self.words >= _MIN_COMPLETE_WORDS else _shorten(
+                sentence, MAX_SPOKEN_WORDS - self.words, self.max_chars - self.chars)
+            n, c = len(sentence.split()), _billed_chars(sentence)
+            print(f"[LLM] Reply capped at {self.words + n} words / {self.chars + c} characters for the phone")
+        if sentence:
+            self.sentences += 1
+            self.words += n
+            self.chars += c + 1  # the space before the next sentence
+            self.full = self.full or self.sentences >= MAX_SPOKEN_SENTENCES  # stop now, not after one more sentence
+        return sentence
+
+
+def cap_spoken_sentences(sentences: List[str], reserve_chars: int = 0) -> List[str]:
+    budget = _SpokenBudget(reserve_chars)
+    return [kept for kept in (budget.take(x) for x in sentences) if kept]
+
+
+def cap_spoken_text(text: str, reserve_chars: int = 0) -> str:
+    chunker = _SpokenSentenceChunker()
+    return " ".join(cap_spoken_sentences(chunker.feed(f"{text or ''} ") + chunker.flush(), reserve_chars))
+
+
+async def call_llm_stream(session: Dict, user_query: str, spoken: bool = True, reserve_chars: int = 0) -> AsyncGenerator[str, None]:
+    """Streams the reply sentence by sentence. For calls (spoken=True) the reply never exceeds the MAX_SPOKEN_* limits;
+    reserve_chars keeps room for a fixed line the agent adds after it. Text chat gets the full reply."""
+    gen = _call_llm_stream_uncapped(session, user_query)
+    try:
+        first = await gen.__anext__()
+    except StopAsyncIteration:
+        await gen.aclose()
+        return
+    if _is_unclear(first):
+        await gen.aclose()
+        yield _unclear_reply(session, user_query, spoken)
+        return
+    session["unclear_streak"] = 0
+    gen = _prepend(first, gen)
+    if not spoken:
+        try:
+            async for sentence in gen:
+                yield _fix_reply(sentence, session)
+        finally:
+            await gen.aclose()
+        return
+    budget = _SpokenBudget(reserve_chars)
+    try:
+        async for sentence in gen:
+            kept = budget.take(_fix_reply(sentence, session))
+            if kept:
+                yield kept
+            if budget.full:
+                break
+    finally:
+        await gen.aclose()
+
+
+# --- Final safety pass on every reply sentence (the prompt asks for the same; this catches what slips through) ---
+# Never promise guaranteed placement: the knowledge base marks "100% placement" demands as an escalation topic, but
+# scraped website text ("100% Practical & Placement-Focused") made the model say "100% placement assistance".
+_PLACEMENT_PROMISE = re.compile(
+    r"\b100\s*(?:%|percent|pratishat)\s*(?:job|placement)\s*(?:assistance|support|guarantee|guaranteed|assurance)?", re.I)
+_PLACEMENT_GUARANTEE = re.compile(r"\b(?:a\s+)?(?:(?:guaranteed|assured)\s+(?:job|placement)s?|(?:job|placement)\s+guarantee)\b", re.I)
+# Hindi first-person verbs must match the agent's gender: "bol raha/rahi hoon", "batata hoon" from a female agent.
+_SLASH_GENDER = re.compile(r"\b(\w+?)(a|i)\s*/\s*\1(a|i)\b", re.I)
+_HOON = r"(?=\s+(?:hoon|hun|hu|hu\.|hoon\.)\b)"
+_TO_FEMALE = [(re.compile(r"\b(\w+?)ta" + _HOON, re.I), r"\1ti"), (re.compile(r"\braha" + _HOON, re.I), "rahi"),
+              (re.compile(r"\bgaya" + _HOON, re.I), "gayi"), (re.compile(r"\bpaaya" + _HOON, re.I), "paayi")]
+_TO_MALE = [(re.compile(r"\b(\w+?)ti" + _HOON, re.I), r"\1ta"), (re.compile(r"\brahi" + _HOON, re.I), "raha"),
+            (re.compile(r"\bgayi" + _HOON, re.I), "gaya"), (re.compile(r"\bpaayi" + _HOON, re.I), "paaya")]
+
+
+def _agent_is_male(session: Dict) -> bool:
+    from app.services.ai.tts_engine import _MALE_VOICES
+    return ((session.get("config") or {}).get("voice_id") or "") in _MALE_VOICES
+
+
+def _fix_reply(text: str, session: Dict) -> str:
+    text = _PLACEMENT_PROMISE.sub("dedicated placement assistance", text)
+    text = _PLACEMENT_GUARANTEE.sub("placement assistance", text)
+    male = _agent_is_male(session)
+    text = _SLASH_GENDER.sub(lambda m: m.group(1) + ("a" if male else "i"), text)
+    for pat, repl in (_TO_MALE if male else _TO_FEMALE):
+        text = pat.sub(repl, text)
+    return text
+
+
+def _is_unclear(text: str) -> bool:
+    return UNCLEAR_MARKER in (text or "").upper().replace(" ", "_")
+
+
+def _unclear_reply(session: Dict, user_query: str, spoken: bool = True) -> str:
+    """What to say instead of interpreting a jumbled message: ask once, then suggest a quieter place or a callback."""
+    from app.services.ai.tts_engine import get_still_unclear_message, get_unclear_meaning_message
+    streak = int(session.get("unclear_streak", 0)) + 1
+    session["unclear_streak"] = streak
+    lang = session.get("language") or "en-IN"
+    print(f"[LLM] Caller message unclear (streak {streak}): {user_query[:80]!r} - not interpreting it")
+    if not spoken:
+        return ("Sorry, I couldn't understand that message. Could you write it again in a few words?" if lang.startswith("en")
+                else "Sorry, main ye message samajh nahi paayi. Kya aap ise thode shabdon mein phir se likh sakte hain?")
+    return get_unclear_meaning_message(lang) if streak == 1 else get_still_unclear_message(lang)
+
+
+async def _prepend(first: str, gen: AsyncGenerator[str, None]) -> AsyncGenerator[str, None]:
+    try:
+        yield first
+        async for x in gen:
+            yield x
+    finally:
+        await gen.aclose()
+
+
+async def _call_llm_stream_uncapped(session: Dict, user_query: str) -> AsyncGenerator[str, None]:
     """
     3-Tier Fallback Real-Time Streaming Generator:
     - Tier 1: AsyncGroq Streaming (Primary)
@@ -748,6 +1034,7 @@ async def call_llm_stream(session: Dict, user_query: str) -> AsyncGenerator[str,
 
             if stream:
                 chunker = _SpokenSentenceChunker()
+                written = 0
                 try:
                     async for chunk in stream:
                         if not chunk.choices:
@@ -755,6 +1042,7 @@ async def call_llm_stream(session: Dict, user_query: str) -> AsyncGenerator[str,
                         delta = chunk.choices[0].delta.content or ""
                         if not delta:
                             continue
+                        written += len(delta)
                         for sentence in chunker.feed(delta):
                             groq_succeeded = True
                             yield sentence
@@ -770,6 +1058,13 @@ async def call_llm_stream(session: Dict, user_query: str) -> AsyncGenerator[str,
                         for sentence in chunker.flush():
                             yield sentence
                         return
+                finally:
+                    _meter(session, model_name, messages, written)
+                    # The reply was capped or the caller interrupted: hang up on Groq so it stops writing (and billing).
+                    try:
+                        await stream.close()
+                    except Exception:
+                        pass
 
     # Tier 2: Gemini Flash Lite Streaming
     gemini_succeeded = False

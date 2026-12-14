@@ -6,8 +6,9 @@ Runs asynchronously via AsyncSession to prevent blocking FastAPI event loop.
 from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from collections import Counter
 from typing import Dict, Any, Optional
-from app.db.session import get_db
+from app.db.session import READ_ONLY_OPTIONS, get_db
 from app.core.auth import get_optional_tenant_auth, resolve_tenant_scope, tenant_alias_ids
 from app.config import settings
 
@@ -63,72 +64,49 @@ async def get_analytics_overview(
             where_clause = f"WHERE tenant_id IN ({placeholders})"
             params = {f"tid{i}": t for i, t in enumerate(alias_ids)}
 
-        # 1. Calls aggregate
-        result = await db.execute(text(f"""
-            SELECT 
-                COUNT(*) as total_calls,
-                COUNT(CASE WHEN transferred = true THEN 1 END) as transferred_calls,
-                COALESCE(SUM(
-                    CASE 
-                        WHEN duration > 0 THEN duration 
-                        WHEN end_time IS NOT NULL AND start_time IS NOT NULL 
-                            THEN EXTRACT(EPOCH FROM (end_time - start_time))
-                        ELSE 0 
-                    END
-                ), 0) as total_duration,
-                COALESCE(AVG(
-                    CASE 
-                        WHEN duration > 0 THEN duration 
-                        WHEN end_time IS NOT NULL AND start_time IS NOT NULL 
-                            THEN EXTRACT(EPOCH FROM (end_time - start_time))
-                        ELSE NULL 
-                    END
-                ), 0) as avg_duration
-            FROM calls
-            {where_clause}
-        """), params)
-        calls_agg = result.mappings().first()
+        # Everything comes from one grouped scan (was four queries, each a round trip to the remote database)
+        await db.connection(execution_options=READ_ONLY_OPTIONS)
+        rows = (await db.execute(text(f"""
+            SELECT COALESCE(outcome_tag, 'in_progress') AS outcome, caller_sentiment AS sentiment,
+                   COUNT(*) AS n,
+                   COUNT(CASE WHEN transferred = true THEN 1 END) AS transferred,
+                   SUM(dur) AS dur_sum, COUNT(dur) AS dur_n,
+                   (SELECT COUNT(*) FROM leads {where_clause}) AS leads
+            FROM (
+                SELECT outcome_tag, caller_sentiment, transferred,
+                       CASE
+                           WHEN duration > 0 THEN duration
+                           WHEN end_time IS NOT NULL AND start_time IS NOT NULL
+                               THEN EXTRACT(EPOCH FROM (end_time - start_time))
+                       END AS dur
+                FROM calls {where_clause}
+            ) c
+            GROUP BY 1, 2
+        """), params)).mappings().all()
 
-        total_calls = calls_agg["total_calls"] or 0
-        transferred_calls = calls_agg["transferred_calls"] or 0
-        total_duration_sec = float(calls_agg["total_duration"] or 0)
-        avg_duration_sec = float(calls_agg["avg_duration"] or 0)
+        total_calls = sum(r["n"] for r in rows)
+        transferred_calls = sum(r["transferred"] for r in rows)
+        total_duration_sec = sum((float(r["dur_sum"] or 0) for r in rows), 0.0)
+        timed_calls = sum(r["dur_n"] for r in rows)
+        avg_duration_sec = total_duration_sec / timed_calls if timed_calls else 0.0
+        if rows:
+            leads_count = rows[0]["leads"] or 0
+        else:  # no calls yet: leads can still exist (added by hand or from the website)
+            leads_count = (await db.execute(text(f"SELECT COUNT(*) FROM leads {where_clause}"), params)).scalar() or 0
 
-        # 2. Leads count
-        leads_result = await db.execute(text(f"SELECT COUNT(*) FROM leads {where_clause}"), params)
-        leads_count = leads_result.scalar() or 0
-
-        # 3. Containment & Lead Conversion Rates
         if total_calls > 0:
-            ai_resolved = total_calls - transferred_calls
-            containment_rate = round((ai_resolved / total_calls) * 100, 1)
+            containment_rate = round(((total_calls - transferred_calls) / total_calls) * 100, 1)
             lead_capture_rate = min(100.0, round((leads_count / total_calls) * 100, 1))
         else:
             containment_rate = 100.0
             lead_capture_rate = 0.0
 
-        # 4. Sentiment breakdown
-        sent_where = f"{where_clause} AND caller_sentiment IS NOT NULL AND caller_sentiment != ''" if where_clause else "WHERE caller_sentiment IS NOT NULL AND caller_sentiment != ''"
-        sentiment_result = await db.execute(text(f"""
-            SELECT caller_sentiment, COUNT(*) as cnt 
-            FROM calls 
-            {sent_where}
-            GROUP BY caller_sentiment 
-            ORDER BY cnt DESC
-        """), params)
-        sentiment_rows = sentiment_result.fetchall()
-        sentiment_breakdown = {r[0]: r[1] for r in sentiment_rows}
-
-        # 5. Outcome breakdown
-        outcome_result = await db.execute(text(f"""
-            SELECT COALESCE(outcome_tag, 'in_progress') as outcome, COUNT(*) as cnt 
-            FROM calls 
-            {where_clause}
-            GROUP BY outcome_tag 
-            ORDER BY cnt DESC
-        """), params)
-        outcome_rows = outcome_result.fetchall()
-        outcome_breakdown = {r[0]: r[1] for r in outcome_rows}
+        outcomes, sentiments = Counter(), Counter()
+        for r in rows:
+            outcomes[r["outcome"]] += r["n"]
+            if r["sentiment"]:
+                sentiments[r["sentiment"]] += r["n"]
+        outcome_breakdown, sentiment_breakdown = dict(outcomes.most_common()), dict(sentiments.most_common())
 
         total_mins = int(total_duration_sec // 60)
         total_secs = int(total_duration_sec % 60)

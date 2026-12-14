@@ -62,3 +62,6 @@ temp_audio/
 .DS_Store
 ._*
 Thumbs.db
+
+# Audio of fixed lines, rebuilt automatically
+data/tts_static/

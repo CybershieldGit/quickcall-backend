@@ -122,8 +122,8 @@ async def _process_and_reply_whatsapp(
             return
 
         session_id = f"wa_{from_number.replace('+', '').replace(' ', '')}"
-        sess = _get_or_create_chat_session(session_id, tenant_id, "hi-IN", trusted=True)
-        config = sess.get("config") or load_tenant_config(tenant_id) or {}
+        sess = await asyncio.to_thread(_get_or_create_chat_session, session_id, tenant_id, "hi-IN", trusted=True)
+        config = sess.get("config") or await asyncio.to_thread(load_tenant_config, tenant_id) or {}
         b_name, advisor = _get_business_info(tenant_id, config)
         curr_lang = sess.get("language", "hi-IN")
 
@@ -166,7 +166,7 @@ async def _process_and_reply_whatsapp(
         # 3. Brochure Request
         elif detect_brochure_intent(clean_msg):
             rules = config.get("business_rules", {})
-            b_url = get_tenant_brochure_url(tenant_id)
+            b_url = await asyncio.to_thread(get_tenant_brochure_url, tenant_id)
             b_title = rules.get("brochure_title") or f"{b_name} Official Brochure"
             reply = (
                 f"Here is the official {b_name} brochure: {b_url}\n\n"

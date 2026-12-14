@@ -187,6 +187,20 @@ class CreditTransaction(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
+class PasswordLink(Base):
+    """A one-time email link that lets a client set their password: the welcome link when an admin or partner
+    creates the account (no password is set for them), and the forgot-password link. Only a hash is stored."""
+    __tablename__ = "password_links"
+
+    token_hash = Column(String(64), primary_key=True)  # sha256 of the token in the link
+    tenant_id = Column(String(64), ForeignKey("tenants.tenant_id"), nullable=False, index=True)
+    purpose = Column(String(16), nullable=False)       # invite, reset
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    created_by = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class CreditOrder(Base):
     """A Razorpay order for an online credit recharge. Credits are added once, when it is paid."""
     __tablename__ = "credit_orders"

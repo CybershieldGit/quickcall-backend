@@ -408,7 +408,7 @@ async def send_email_message(
 
     # Load tenant configuration
     tid = normalize_tenant_id(tenant_id)
-    cfg = load_tenant_config(tid) or {}
+    cfg = await asyncio.to_thread(load_tenant_config, tid) or {}
     rules = cfg.get("business_rules", {})
     b_name = cfg.get("business_name") or "Cloud Intellect"
 
@@ -663,14 +663,14 @@ async def send_brochure(
     - Calls corresponding channel transport with tenant-specific branding
     """
     tid = normalize_tenant_id(tenant_id)
-    cfg = load_tenant_config(tid) or {}
+    cfg = await asyncio.to_thread(load_tenant_config, tid) or {}
     rules = cfg.get("business_rules", {})
 
     b_name = cfg.get("business_name") or "Cloud Intellect"
     advisor = rules.get("agent_name") or rules.get("advisor_name") or "Riya"
     
     # 1. Resolve tenant-specific brochure URL
-    brochure_url = get_tenant_brochure_url(tid)
+    brochure_url = await asyncio.to_thread(get_tenant_brochure_url, tid)
 
     brochure_title = rules.get("brochure_title") or f"{b_name} Official Information & Brochure"
     

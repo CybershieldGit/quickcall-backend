@@ -25,6 +25,8 @@ _SCHEMA = [
                            duration_seconds REAL, billable_minutes REAL, rate_per_min REAL, wholesale_rate_per_min REAL,
                            client_charged REAL, reseller_cost REAL, reseller_profit REAL, owner_net_profit REAL,
                            notes TEXT, timestamp TIMESTAMP)""",
+    """CREATE TABLE credit_transactions (txn_id TEXT PRIMARY KEY, tenant_id TEXT, kind TEXT, credits REAL, balance_after REAL,
+                           call_id TEXT, reference TEXT, note TEXT, actor TEXT, created_at TIMESTAMP)""",
 ]
 
 

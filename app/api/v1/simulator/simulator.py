@@ -2,6 +2,7 @@
 Web Simulator API — Powers the in-browser voice call simulator UI.
 Supports: text turns, Deepgram audio STT turns, TTS audio generation, session management.
 """
+import asyncio
 import re
 import uuid
 import tempfile
@@ -103,7 +104,7 @@ def _wav_header(sample_rate: int) -> bytes:
 
 async def _lab_voice_stream(text: str, voice_id: Optional[str]):
     """Yields (media_type, chunk) pairs: the first item only sets the type."""
-    from app.services.ai.tts_engine import resolve_agent_voice, _edge_voice_for, stream_synthesize_pcm
+    from app.services.ai.tts_engine import resolve_agent_voice, _edge_voice_for, stream_synthesize_pcm, cartesia_primary
     import edge_tts
     rv = resolve_agent_voice(voice_id)
     key = f"{voice_id or 'default'}|{text}"
@@ -114,7 +115,7 @@ async def _lab_voice_stream(text: str, voice_id: Optional[str]):
         yield media, data
         return
     collected = bytearray()
-    if rv is None or rv[0] == "edge":
+    if (rv is None or rv[0] == "edge") and not cartesia_primary():
         media = "audio/mpeg"
         yield media, b""
         voice = _edge_voice_for(voice_id if rv else None, text)
@@ -292,7 +293,7 @@ async def set_tts(
 ):
     """Dynamically toggle TTS engine between deepgram (testing) and sarvam (production)."""
     try:
-        new_engine = set_runtime_tts_engine(engine)
+        new_engine = await asyncio.to_thread(set_runtime_tts_engine, engine)
         return {
             "status": "success",
             "active_tts_engine": new_engine,
@@ -325,7 +326,7 @@ async def preview_tts_audio(
     enforce_rate_limit("preview_tts:global", limit=300, window_seconds=3600)
 
     eng = (voice_engine or getattr(settings, "TTS_ENGINE", "edge-tts")).lower().strip()
-    if eng in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False):
+    if eng != "cartesia" and (eng in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False)):
         return StreamingResponse(
             stream_edge_tts_mp3(text=text, voice_name=voice_id),
             media_type="audio/mpeg",

@@ -45,6 +45,7 @@ def db(tmp_path, monkeypatch):
             conn.execute(text(s))
     monkeypatch.setattr(engine, "sync_engine", eng)
     monkeypatch.setattr(crm, "sync_engine", eng)
+    monkeypatch.setattr(crm, "read_engine", eng)
     monkeypatch.setattr(crm, "get_crm_settings", lambda tid: {"max_attempts": 2, "call_window_start": "00:00",
                                                                "call_window_end": "23:59", "timezone_offset_minutes": 330})
     monkeypatch.setattr(crm, "send_callback_async", lambda *a, **k: None)

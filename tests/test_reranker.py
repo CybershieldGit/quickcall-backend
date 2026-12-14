@@ -58,11 +58,28 @@ def test_grounded_context_places_reranked_facts_at_top(monkeypatch):
     query = "What is the fee for the digital marketing course?"
 
     # Small knowledge base: sent whole, without repeating the re-ranked chunks (saves tokens per turn).
+    # "Small" is set explicitly so the test doesn't depend on how much this tenant has uploaded.
+    from app.services.ai import llm_service as _ls
+    monkeypatch.setattr(_ls, "FULL_KB_MAX_CHARS", 10**9)
     small = _prepare_grounded_knowledge_context("cl_idigitalstudie_82d5", query)
     assert "=== TOP RE-RANKED VERIFIED FACTS SPECIFIC TO CALLER'S QUESTION ===" not in small
 
-    # Large knowledge base: narrowed to the re-ranked facts placed at the top.
+    # Large knowledge base: only the re-ranked facts are sent, not the whole base as well.
     monkeypatch.setattr(llm_service, "FULL_KB_MAX_CHARS", 0)
     large = _prepare_grounded_knowledge_context("cl_idigitalstudie_82d5", query)
     assert "=== TOP RE-RANKED VERIFIED FACTS SPECIFIC TO CALLER'S QUESTION ===" in large
-    assert "=== COMPLETE APPROVED BUSINESS KNOWLEDGE BASE ===" in large
+    assert "=== COMPLETE APPROVED BUSINESS KNOWLEDGE BASE ===" not in large
+    assert len(large) < len(small)
+
+    # Hinglish and unsure questions are also narrowed, never the whole base.
+    for q in ("course kitne mahine ka hai", "What tools will I learn?"):
+        ctx = _prepare_grounded_knowledge_context("cl_idigitalstudie_82d5", q)
+        assert "=== TOP RE-RANKED VERIFIED FACTS" in ctx and len(ctx) < len(small)
+
+
+def test_hinglish_questions_are_searched_in_english():
+    from app.services.knowledge.hinglish_query import to_search_english
+    assert to_search_english("course kitne mahine ka hai") == "course how many months"
+    assert to_search_english("refund milega agar cancel karu") == "refund get if cancel do"
+    assert to_search_english("What is the fee?") == "What is the fee?"           # English: untouched
+    assert to_search_english("Is the main campus open at this time?") == "Is the main campus open at this time?"

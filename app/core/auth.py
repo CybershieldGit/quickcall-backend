@@ -14,6 +14,7 @@ verify_tenant_access / resolve_tenant_scope.
 import hmac
 import hashlib
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 
@@ -23,7 +24,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import text
 
 from app.config import settings
-from app.db.session import sync_engine
+from app.db.session import read_engine, sync_engine
 
 security_scheme = HTTPBearer(auto_error=False)
 
@@ -158,6 +159,38 @@ def get_current_reseller(
     )
 
 
+# Every tenant request used to query the tenant's status. Remembered briefly; suspending a client from the admin
+# console clears it at once in this process, and any other process notices within the TTL.
+_STATUS_TTL_S = 15.0
+_TENANT_STATUS_CACHE: Dict[str, tuple] = {}
+_TENANT_RESELLER_CACHE: Dict[str, tuple] = {}
+
+
+def invalidate_tenant_auth_cache(tenant_id: Optional[str] = None) -> None:
+    for cache in (_TENANT_STATUS_CACHE, _TENANT_RESELLER_CACHE):
+        if tenant_id:
+            cache.pop(tenant_id, None)
+        else:
+            cache.clear()
+
+
+def _cached_tenant_column(cache: Dict[str, tuple], sql: str, tenant_id: str) -> Optional[str]:
+    hit = cache.get(tenant_id)
+    now = time.monotonic()
+    if hit and now - hit[0] < _STATUS_TTL_S:
+        return hit[1]
+    with read_engine.connect() as conn:
+        value = conn.execute(text(sql), {"tid": tenant_id}).scalar()
+    if len(cache) > 5000:
+        cache.clear()
+    cache[tenant_id] = (now, value)
+    return value
+
+
+def _tenant_status(tenant_id: str) -> Optional[str]:
+    return _cached_tenant_column(_TENANT_STATUS_CACHE, "SELECT status FROM tenants WHERE tenant_id = :tid", tenant_id)
+
+
 def _authenticate_principal(
     credentials: Optional[HTTPAuthorizationCredentials],
     x_api_key: Optional[str],
@@ -170,11 +203,7 @@ def _authenticate_principal(
         if payload.get("role") == "tenant" and payload.get("tenant_id"):
             tid = payload["tenant_id"]
             try:
-                with sync_engine.connect() as conn:
-                    st = conn.execute(
-                        text("SELECT status FROM tenants WHERE tenant_id = :tid"),
-                        {"tid": tid},
-                    ).scalar()
+                st = _tenant_status(tid)
                 if st in ("suspended", "terminated"):
                     return None
             except Exception:
@@ -254,12 +283,9 @@ def verify_tenant_access(requested_tenant_id: str, auth: Optional[Dict[str, Any]
     if caller_tenant:
         return requested_tenant_id in tenant_alias_ids(caller_tenant)
     if auth.get("role") == "reseller" and auth.get("reseller_id"):
-        with sync_engine.connect() as conn:
-            row = conn.execute(
-                text("SELECT reseller_id FROM tenants WHERE tenant_id = :tid"),
-                {"tid": requested_tenant_id}
-            ).fetchone()
-            return bool(row and row[0] == auth["reseller_id"])
+        owner = _cached_tenant_column(
+            _TENANT_RESELLER_CACHE, "SELECT reseller_id FROM tenants WHERE tenant_id = :tid", requested_tenant_id)
+        return bool(owner and owner == auth["reseller_id"])
     return False
 
 

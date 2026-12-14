@@ -37,6 +37,14 @@ def init_database():
                 ALTER TABLE tenant_phone_numbers ALTER COLUMN sip_password TYPE VARCHAR(256);
                 ALTER TABLE phone_number_pool ALTER COLUMN sip_password TYPE VARCHAR(256);
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS agent_id VARCHAR(64);
+                -- Our own provider cost per call (internal, never shown to clients); read by scripts/cost_report.py
+                CREATE TABLE IF NOT EXISTS call_costs (
+                    call_id VARCHAR(128) PRIMARY KEY,
+                    tenant_id VARCHAR(128),
+                    duration_seconds FLOAT, tts_cost FLOAT, stt_cost FLOAT, groq_cost FLOAT, total_cost FLOAT,
+                    tts_billed_chars INTEGER, stt_seconds FLOAT, llm_tokens INTEGER, voice_engine VARCHAR(32),
+                    created_at TIMESTAMP
+                );
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS summary TEXT;
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS primary_concern VARCHAR(255);
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS caller_sentiment VARCHAR(64);
@@ -164,7 +172,7 @@ def init_database():
                         t_id,
                         "Rohan",
                         "Placement & Career Counselor",
-                        "You are Rohan, dedicated Placement and Career Counselor at iDigital Studies. Your goal is to advise students on job opportunities, our 50+ hiring partner companies (like TCS, Wipro, Infosys), 90% placement success rate, internship projects, resume reviews, and placement assistance process. If the caller asks for admissions, direct them to our admissions team.",
+                        "You are Rohan, dedicated Placement and Career Counselor at iDigital Studies. Your goal is to advise students on job opportunities, our 50+ hiring partner companies (like TCS, Wipro, Infosys), 95% placement success rate, internship projects, resume reviews, and placement assistance process. If the caller asks for admissions, direct them to our admissions team.",
                         "Hello, I am Rohan, Placement Counselor at iDigital Studies. How can I assist you with internship and job placement queries today?",
                         "+919560732274",
                         False

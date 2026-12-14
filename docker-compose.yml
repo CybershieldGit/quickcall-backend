@@ -1,37 +1,7 @@
+# The app uses the PostgreSQL and Redis already running, at DATABASE_URL, SYNC_DATABASE_URL and REDIS_URL in .env.
+# It does not create a database of its own. Run one copy of the app at a time: a second one (for example on a
+# laptop) would register on the same RP Digital line and answer or dial the same calls.
 services:
-  db:
-    image: pgvector/pgvector:pg16
-    container_name: qwickcall-postgres
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: qwickcall
-      POSTGRES_USER: ${POSTGRES_USER:-qwickcall_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-qwickcall_secure_pass}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-qwickcall_user} -d qwickcall"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    networks:
-      - qwickcall-net
-
-  redis:
-    image: redis:7-alpine
-    container_name: qwickcall-redis
-    restart: unless-stopped
-    command: redis-server --appendonly yes
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    networks:
-      - qwickcall-net
-
   app:
     build:
       context: .
@@ -41,27 +11,18 @@ services:
     env_file:
       - .env
     environment:
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-qwickcall_user}:${POSTGRES_PASSWORD:-qwickcall_secure_pass}@db:5432/qwickcall
-      - SYNC_DATABASE_URL=postgresql://${POSTGRES_USER:-qwickcall_user}:${POSTGRES_PASSWORD:-qwickcall_secure_pass}@db:5432/qwickcall
-      - REDIS_URL=redis://redis:6379/0
+      - ENVIRONMENT=production
+      - PORT=8001
       - FORWARDED_ALLOW_IPS=*
     volumes:
       - qwickcall_data:/app/data
     ports:
       - "127.0.0.1:8001:8001"
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - qwickcall-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
 volumes:
-  postgres_data:
-  redis_data:
   qwickcall_data:
-
-networks:
-  qwickcall-net:
-    driver: bridge

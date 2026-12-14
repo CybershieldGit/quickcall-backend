@@ -78,12 +78,12 @@ IDS_RAM_KNOWLEDGE = {
         "en": "Our batches run Monday to Saturday from 9 AM to 6 PM. You can choose a morning or evening batch based on your schedule."
     },
     "placement": {
-        "hi": "iDigital Studies mein 90% placement success rate hai aur 50 se zyada hiring partners hain, sath hi 100% placement assistance milta hai. Kya aap partner companies ke baare mein janna chahte hain?",
-        "en": "We offer 100% placement assistance with a 90% placement success rate and over 50 hiring partner companies. Would you like to know more about our hiring partners?"
+        "hi": "iDigital Studies mein eligible students ko dedicated placement assistance milta hai, jaise resume building, mock interviews aur hiring partners ke saath recruitment drives. Kya aap iske baare mein detail mein janna chahenge?",
+        "en": "Eligible students get dedicated placement assistance: resume building, mock interviews and recruitment drives with our hiring partners. Would you like more detail on that?"
     },
     "syllabus": {
         "hi": "Hum 6 mahine ka Master in Digital Marketing aur 3 mahine ka Specialist course offer karte hain, jisme SEO, Google Ads aur live client projects shamil hain. Kya aap detail syllabus dekhna chahenge?",
-        "en": "We offer a 6-month Master program and a 3-month Specialist course covering SEO, performance ads, and live projects with 100% placement support. Would you like details on the modules?"
+        "en": "We offer a 6-month Master program and a 3-month Specialist course covering SEO, performance ads, and live projects with dedicated placement assistance. Would you like details on the modules?"
     },
     "tools": {
         "hi": "Course ke dauran aapko ChatGPT, Canva, SEMrush aur Google Ads jaise latest industry tools par practical training di jaati hai. Kya aap practical projects ke baare mein janna chahte hain?",
@@ -115,7 +115,7 @@ IDS_RAM_KNOWLEDGE = {
     },
     "default": {
         "hi": "iDigital Studies mein hum practical live projects aur placement support ke sath digital marketing sikhate hain. Kya aap course ya fees ke baare mein janna chahte hain?",
-        "en": "At iDigital Studies, we provide hands-on digital marketing training with live client projects and 100% placement support. Would you like details on our syllabus or fees?"
+        "en": "At iDigital Studies, we provide hands-on digital marketing training with live client projects and dedicated placement assistance. Would you like details on our courses or fees?"
     }
 }
 
@@ -241,7 +241,14 @@ def get_ram_fallback_response(session: Dict, user_query: str) -> str:
     # 6. No confident match: hand off honestly instead of guessing. (This used to read out the first sentence of
     # the most word-overlapping knowledge chunk, which was usually unrelated to what the caller asked.)
 
-    # 7. Default fallback response from RAM
+    # 7. Default fallback response from RAM. Repeating one line word for word makes the agent sound broken (81% of
+    # replies in the Dec 11 load test), so alternate with an offer of a callback.
+    default_line = tenant_kb.get("default", {}).get(lang_key)
+    said = next((h.get("content") or "" for h in reversed(session.get("history") or []) if h.get("role") == "assistant"), "")
+    if default_line and default_line[:40] in said:
+        return ("I don't have that detail in front of me right now. Shall I have our team call you back with the exact answer?"
+                if lang_key == "en" else
+                "Iski sahi jaankari abhi mere paas nahi hai. Kya main team se aapko callback karwa doon?")
     return tenant_kb.get("default", {}).get(lang_key, "We are here to assist you with our programs. How can I help you today?")
 
 

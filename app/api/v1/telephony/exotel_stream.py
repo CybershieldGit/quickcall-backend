@@ -15,6 +15,7 @@ import json
 import re
 import traceback
 import httpx
+from app.services.ai.stt_engine import prewarm_active_stt
 from collections import deque
 from typing import Optional, Dict, Any, List, Tuple
 from urllib.parse import parse_qs
@@ -218,7 +219,7 @@ async def websocket_exotel_stream(websocket: WebSocket):
     call_id: str = url_call_sid or f"call_{asyncio.get_event_loop().time()}"
     caller_phone: str = url_caller
     called_phone: str = url_called
-    tenant_id, agent_id = _resolve_did_route(called_phone)
+    tenant_id, agent_id = await asyncio.to_thread(_resolve_did_route, called_phone)
     agent: Optional[VoiceAgent] = None
 
     # State & Monitoring tracking
@@ -748,9 +749,30 @@ async def websocket_exotel_stream(websocket: WebSocket):
 
     async def _stt_for_turn(audio: bytes, dictating: bool):
         lang_hint = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+        from app.services.telemetry.call_cost import meter_stt
+        meter_stt(SESSIONS.get(call_id), len(audio))
         return await transcribe_pcm(audio, sample_rate=8000, language_hint=lang_hint, is_dictating=dictating)
 
-    speculative = SpeculativeTranscriber(_stt_for_turn)
+    live_stt = {"call": None}  # this call's live STT connection, reused turn to turn
+
+    def _live_for_turn():
+        from app.services.ai.stt_streaming import DeepgramLiveCall, streaming_enabled
+        if not streaming_enabled():
+            return None
+        lang_hint = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+        cur = live_stt["call"]
+        if cur is None or not cur.usable or not cur.matches(lang_hint):
+            if cur is not None:
+                cur.close()
+            cur = live_stt["call"] = DeepgramLiveCall(lang_hint, sample_rate=8000)
+        return cur
+
+    def _close_live_stt():
+        if live_stt["call"] is not None:
+            live_stt["call"].close()
+            live_stt["call"] = None
+
+    speculative = SpeculativeTranscriber(_stt_for_turn, live_factory=_live_for_turn)
 
     async def handle_end_of_turn(audio: bytes, speculation_valid: bool, dictating: bool, eot_perf: float):
         """Runs as a task so the media loop keeps reading audio (STT used to be awaited inline)."""
@@ -804,8 +826,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
 
         filler_info = None
         if should_use_filler(user_text, getattr(agent, "session", None)):
-            filler_info = get_conversational_filler(user_text, getattr(agent, "session", None),
-                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
+            filler_info = await asyncio.to_thread(get_conversational_filler, user_text, getattr(agent, "session", None),
+                                                  voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
         CallMonitor.filler_event(bool(filler_info), filler_info[0] if filler_info else None, len(filler_info[1]) if filler_info else 0)
 
         await stream_and_play_turn(
@@ -897,7 +919,7 @@ async def websocket_exotel_stream(websocket: WebSocket):
 
                 # Tier-1 Tenant & Agent Resolution
                 # Unknown DID with no DEFAULT_TENANT_ID yields "", which the wallet check below rejects
-                tenant_id, agent_id = _resolve_did_route(called_phone)
+                tenant_id, agent_id = await asyncio.to_thread(_resolve_did_route, called_phone)
 
                 # Financial Guardrail: Verify prepaid wallet balance before processing call
                 from app.services.tenant.tenant_service import check_tenant_wallet_balance
@@ -917,6 +939,7 @@ async def websocket_exotel_stream(websocket: WebSocket):
                     from app.core import rag_engine
                     await asyncio.to_thread(rag_engine.get_tenant_knowledge_text, tenant_id)
                     greeting = agent.get_greeting()
+                    speculative.prepare_live()  # streaming STT connects while the greeting plays
                 except Exception as ge:
                     print(f"[ExotelStream] Error initializing agent or greeting: {ge}")
                     greeting = "Namaste! Hamari service mein aapka swagat hai. Main aapki kya madad kar sakti hoon?"
@@ -956,6 +979,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
                         speculative.invalidate()
                         # ~200 ms before the trigger so the first syllable isn't clipped
                         detector.start_from_frames(_tail_frames(recent_audio_frames, 200))
+                        asyncio.create_task(prewarm_active_stt())
+                        speculative.start_live(bytes(detector.buffer))
                         recent_audio_frames.clear()
                     continue
 
@@ -968,6 +993,8 @@ async def websocket_exotel_stream(websocket: WebSocket):
                         await clear_exotel_playback()
                         speculative.invalidate()
                         detector.start_from_frames(_tail_frames(recent_audio_frames, 200), prefix_audio=prefix)
+                        asyncio.create_task(prewarm_active_stt())
+                        speculative.start_live(bytes(detector.buffer))
                         pending_turn_audio = b""
                         recent_audio_frames.clear()
                     continue
@@ -978,15 +1005,26 @@ async def websocket_exotel_stream(websocket: WebSocket):
                 recent_audio_frames.append(raw_bytes)
                 sess_check = SESSIONS.get(call_id, {}) or {}
                 b_ctx = sess_check.get("brochure_context", {}) or {}
-                is_dictating = bool(b_ctx.get("active") and b_ctx.get("step") in ("ask_email", "ask_whatsapp_number"))
+                is_dictating = bool(b_ctx.get("active") and b_ctx.get("step") in ("ask_email", "ask_whatsapp_number")) or (
+                    sess_check.get("state") == "LEAD_CAPTURE" and sess_check.get("lead_step") == "phone")
 
+                had_live = speculative.live is not None
                 ev = detector.feed(raw_bytes, energy, dictating=is_dictating)
-                if ev is None or ev.kind == "speech_start":
+                if had_live:
+                    speculative.feed_live(raw_bytes)  # streaming STT hears the turn as it is spoken
+                if ev is not None and ev.kind == "speech_start":
+                    asyncio.create_task(prewarm_active_stt())  # connection ready by the time they finish
+                    speculative.start_live(bytes(detector.buffer))
+                    continue
+                if ev is None:
                     continue
                 if ev.kind == "speculate":
                     speculative.speculate(ev.audio, is_dictating)
-                elif ev.kind in ("resumed", "discard"):
+                elif ev.kind == "resumed":
                     speculative.invalidate()
+                elif ev.kind == "discard":
+                    speculative.invalidate()
+                    speculative.end_live()
                 elif ev.kind == "end":
                     if turn_task and not turn_task.done():
                         turn_task.cancel()
@@ -1015,6 +1053,7 @@ async def websocket_exotel_stream(websocket: WebSocket):
         print(f"[ExotelStream Error] {e}")
         CallMonitor.error(call_id, "ExotelStream", f"Unhandled WebSocket loop exception: {e}", exc=e)
     finally:
+        _close_live_stt()
         try:
             if playback_task and not playback_task.done():
                 playback_task.cancel()
@@ -1028,7 +1067,10 @@ async def websocket_exotel_stream(websocket: WebSocket):
         if call_id in SESSIONS:
             sess = SESSIONS[call_id]
             is_transferred = sess.get("transfer_requested", False) or sess.get("transfer_accepted", False) or sess.get("state") == "TRANSFERRED"
-            outcome = "transferred" if is_transferred else ("completed" if sess.get("state") == "COMPLETED" else "ended")
+            if agent and not is_transferred:
+                agent.save_pending_lead()  # caller hung up halfway through giving callback details
+            outcome = "transferred" if is_transferred else "escalation_failed_lead_captured" if sess.get("lead_saved") else (
+                "completed" if sess.get("state") == "COMPLETED" else "ended")
             try:
                 _log_call_end(call_id, outcome, is_transferred)
             except Exception as le:
