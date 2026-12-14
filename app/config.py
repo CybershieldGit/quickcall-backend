@@ -104,14 +104,30 @@ class Settings:
     IS_PRODUCTION: bool = os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod")
 
     # STT & TTS Configuration
-    # Deepgram is default for development & testing; Sarvam AI is default for production
-    _default_tts: str = "sarvam" if os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod") else "deepgram"
+    # Edge-TTS (en-IN-NeerjaNeural) is the default TTS across development and production
+    _default_tts: str = "edge-tts"
     STT_ENGINE: str = os.getenv("STT_ENGINE", "sarvam")  # sarvam, deepgram
-    TTS_ENGINE: str = os.getenv("TTS_ENGINE", _default_tts).lower()  # deepgram (dev/test), sarvam (production), edge-tts, elevenlabs
+    # Deepgram only: transcribe while the caller talks (live connection per turn) instead of uploading each
+    # finished utterance. Cuts ~0.3-1.2 s per reply. Falls back to the upload on any error.
+    STT_STREAMING: bool = os.getenv("STT_STREAMING", "false").lower() in ("1", "true", "yes")
+    TTS_ENGINE: str = os.getenv("TTS_ENGINE", _default_tts).lower()  # cartesia, edge-tts, sarvam, elevenlabs
     EDGE_TTS_VOICE_EN: str = os.getenv("EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
     EDGE_TTS_VOICE_HI: str = os.getenv("EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
     DEEPGRAM_VOICE_MODEL: str = os.getenv("DEEPGRAM_VOICE_MODEL", "aura-asteria-en")
     
+    # Cartesia Sonic (primary voice when TTS_ENGINE=cartesia). One voice speaks every supported language; the
+    # language of each sentence is detected from its text. Edge-TTS takes over if Cartesia fails.
+    CARTESIA_API_KEY: str = os.getenv("CARTESIA_API_KEY", "")
+    CARTESIA_MODEL: str = os.getenv("CARTESIA_MODEL", "sonic-3")
+    CARTESIA_VERSION: str = os.getenv("CARTESIA_VERSION", "2025-04-16")
+    # Each language has its own calm counselor voice (app/services/ai/languages.py). These override the
+    # English/Hindi one only when set.
+    CARTESIA_VOICE_ID: str = os.getenv("CARTESIA_VOICE_ID", "")
+    CARTESIA_VOICE_ID_MALE: str = os.getenv("CARTESIA_VOICE_ID_MALE", "")
+    CARTESIA_SPEED: float = float(os.getenv("CARTESIA_SPEED", "0.95"))
+    CARTESIA_EMOTION: str = os.getenv("CARTESIA_EMOTION", "content")  # warm and settled; '' for the voice's default
+    CARTESIA_MAX_CONCURRENT: int = int(os.getenv("CARTESIA_MAX_CONCURRENT", "2"))  # the plan's concurrency limit
+
     # Sarvam AI (Indian English / Hinglish Counselor Voice)
     SARVAM_API_KEY: str = os.getenv("SARVAM_API_KEY", "")
     SARVAM_SPEAKER: str = os.getenv("SARVAM_SPEAKER", "ritu")
@@ -161,12 +177,20 @@ class Settings:
     # Wholesale & Margin Economics (INR per min)
     DEFAULT_WHOLESALE_RATE_PER_MIN: float = float(os.getenv("DEFAULT_WHOLESALE_RATE_PER_MIN", "3.00"))
     DEFAULT_DIRECT_RETAIL_RATE_PER_MIN: float = float(os.getenv("DEFAULT_DIRECT_RETAIL_RATE_PER_MIN", "5.00"))
+    # Credits (1 credit = ₹1) and Razorpay online recharge
+    RAZORPAY_KEY_ID: str = os.getenv("RAZORPAY_KEY_ID", "")
+    RAZORPAY_KEY_SECRET: str = os.getenv("RAZORPAY_KEY_SECRET", "")
+    RAZORPAY_WEBHOOK_SECRET: str = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
+    CREDIT_MIN_RECHARGE: float = float(os.getenv("CREDIT_MIN_RECHARGE", "100"))
+    CREDIT_MAX_RECHARGE: float = float(os.getenv("CREDIT_MAX_RECHARGE", "100000"))
     PLATFORM_BASE_COST_PER_MIN: float = float(os.getenv("PLATFORM_BASE_COST_PER_MIN", "2.00"))
 
     # Platform Owner / Admin Credentials
     # ADMIN_PASSWORD has no default: when unset, the env-based owner login is disabled
     ADMIN_EMAIL: str = os.getenv("ADMIN_EMAIL", "admin@qwickcall.ai")
     ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "")
+    # Clients whose workspace the admin may open from the console (comma-separated tenant IDs). Others stay private.
+    ADMIN_WORKSPACE_TENANTS: str = os.getenv("ADMIN_WORKSPACE_TENANTS", "cl_idigitalstudie_82d5")
 
     # Messaging & Brochure Dispatch (WhatsApp & Email)
     WHATSAPP_PROVIDER: str = os.getenv("WHATSAPP_PROVIDER", "mock")  # mock, meta, twilio
@@ -177,6 +201,8 @@ class Settings:
     TWILIO_AUTH_TOKEN: str = os.getenv("TWILIO_AUTH_TOKEN", "")
     TWILIO_WHATSAPP_FROM: str = os.getenv("TWILIO_WHATSAPP_FROM", "+14155238886")
 
+    # Public address of the dashboard, used in account emails (welcome and password links). Falls back to BASE_URL.
+    APP_URL: str = os.getenv("APP_URL", "").strip().rstrip("/")
     EMAIL_PROVIDER: str = os.getenv("EMAIL_PROVIDER", "mock")  # mock, smtp, sendgrid
     SMTP_HOST: str = os.getenv("SMTP_HOST", "smtp.gmail.com")
     SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
@@ -185,6 +211,10 @@ class Settings:
     SMTP_FROM_EMAIL: str = os.getenv("SMTP_FROM_EMAIL", "")
     SENDGRID_API_KEY: str = os.getenv("SENDGRID_API_KEY", "")
     SENDGRID_FROM_EMAIL: str = os.getenv("SENDGRID_FROM_EMAIL", "")
+
+    # Google service account (JSON text or a path to the JSON file) used by the workflow "Add row to Google Sheet"
+    # step. Clients share their sheet with this account's client_email; no per-client Google login is needed.
+    GOOGLE_SERVICE_ACCOUNT_JSON: str = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
 
     # Default Brochure Details
     DEFAULT_BROCHURE_URL: str = os.getenv("DEFAULT_BROCHURE_URL", "")

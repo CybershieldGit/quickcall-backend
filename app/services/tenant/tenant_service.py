@@ -10,7 +10,7 @@ from sqlalchemy import text
 from app.config import settings
 from app.core.auth import tenant_canonical_alias
 from app.core.secrets_box import decrypt_secret
-from app.db.session import sync_engine
+from app.db.session import read_engine, sync_engine
 
 logger = logging.getLogger("qwickcall.tenant")
 
@@ -34,7 +34,7 @@ def load_agent_config(agent_id: str, tenant_id: Optional[str] = None) -> Optiona
         return _AGENT_CONFIG_CACHE[agent_id]
 
     try:
-        with sync_engine.connect() as conn:
+        with read_engine.connect() as conn:
             row = conn.execute(
                 text("""
                     SELECT a.agent_id, a.tenant_id, a.name, a.role_title, a.persona, a.greeting, 
@@ -102,7 +102,7 @@ def load_tenant_config(tenant_id: str, agent_id: Optional[str] = None) -> Option
         return _TENANT_CONFIG_CACHE[cache_key]
 
     try:
-        with sync_engine.connect() as conn:
+        with read_engine.connect() as conn:
             # First, check if there is an active default agent in agents table for this tenant
             ag_row = conn.execute(
                 text("""
@@ -113,12 +113,15 @@ def load_tenant_config(tenant_id: str, agent_id: Optional[str] = None) -> Option
                 """),
                 {"tid": tenant_id, "canon": tenant_canonical_alias(tenant_id)}
             ).fetchone()
-            if ag_row and ag_row[0]:
-                ag_cfg = load_agent_config(ag_row[0], tenant_id)
-                if ag_cfg:
-                    _TENANT_CONFIG_CACHE[cache_key] = ag_cfg
-                    return ag_cfg
+        # load_agent_config takes its own pool connection, so it must run after this one is released: holding one
+        # while waiting for a second deadlocked the pool when 20+ calls started at once (Dec 11 load test).
+        if ag_row and ag_row[0]:
+            ag_cfg = load_agent_config(ag_row[0], tenant_id)
+            if ag_cfg:
+                _TENANT_CONFIG_CACHE[cache_key] = ag_cfg
+                return ag_cfg
 
+        with read_engine.connect() as conn:
             # Fallback to tenant_config table
             row = conn.execute(
                 text("""
@@ -145,7 +148,9 @@ def load_tenant_config(tenant_id: str, agent_id: Optional[str] = None) -> Option
                     "escalation_number": esc_num,
                     "guardrail_topics": ["refund_negotiation", "price_bargaining", "dispute"]
                 }
-                _TENANT_CONFIG_CACHE[cache_key] = cfg
+                # Only cache real tenants: caching made-up ids from public endpoints grew memory without limit
+                if t_row:
+                    _TENANT_CONFIG_CACHE[cache_key] = cfg
                 return cfg
 
             rules = row[1] if isinstance(row[1], dict) else json.loads(row[1] or "{}")
@@ -192,6 +197,20 @@ def clear_did_cache(number: Optional[str] = None):
         _AGENT_CONFIG_CACHE.clear()
 
 
+def clear_tenant_config_cache(tenant_id: str):
+    """
+    Drops everything cached about one tenant after its settings change. Entries are keyed "tenant:agent", so the old
+    _TENANT_CONFIG_CACHE.pop(tenant_id) matched nothing: a new escalation number, routing or brochure saved in the
+    dashboard was ignored by live calls until the server restarted.
+    """
+    from app.core.auth import tenant_alias_ids
+    ids = set(tenant_alias_ids(tenant_id)) | {tenant_id, normalize_tenant_id(tenant_id)}
+    for key in [k for k in list(_TENANT_CONFIG_CACHE) if k.split(":", 1)[0] in ids]:
+        _TENANT_CONFIG_CACHE.pop(key, None)
+    for aid in [a for a, cfg in list(_AGENT_CONFIG_CACHE.items()) if cfg.get("tenant_id") in ids]:
+        _AGENT_CONFIG_CACHE.pop(aid, None)
+
+
 def clear_agent_cache(agent_id: Optional[str] = None):
     """Invalidates agent configuration cache."""
     global _AGENT_CONFIG_CACHE, _TENANT_CONFIG_CACHE, _DID_ROUTE_CACHE
@@ -229,7 +248,7 @@ def resolve_did_route(dialed_number: str) -> Tuple[str, Optional[str]]:
         return _DID_ROUTE_CACHE[cleaned]
 
     try:
-        with sync_engine.connect() as conn:
+        with read_engine.connect() as conn:
             row = conn.execute(
                 text("""
                     SELECT tenant_id, assigned_agent_id FROM tenant_phone_numbers 
@@ -353,7 +372,7 @@ def get_tenant_escalation_target(tenant_id: str, caller_utterance: str = "") -> 
 
     # Fallback to the first team member or default
     first_member = team_routes[0]
-    return (first_member.get("phone", default_phone), first_member.get("department", default_dept))
+    return (first_member.get("phone") or default_phone, first_member.get("department", default_dept))
 
 
 def get_tenant_exotel_credentials(tenant_id: str) -> Dict[str, str]:
@@ -367,7 +386,7 @@ def get_tenant_exotel_credentials(tenant_id: str) -> Dict[str, str]:
         return _TENANT_CREDENTIALS_CACHE[tenant_id]
 
     try:
-        with sync_engine.connect() as conn:
+        with read_engine.connect() as conn:
             row = conn.execute(
                 text("""
                     SELECT telephony_mode, exotel_account_sid, exotel_api_key, exotel_api_token, exotel_caller_id
@@ -412,21 +431,28 @@ def check_tenant_wallet_balance(tenant_id: str, min_required: float = 15.0) -> T
     Returns (is_sufficient, current_balance, message).
     """
     tid = normalize_tenant_id(tenant_id)
-    try:
-        with sync_engine.connect() as conn:
-            row = conn.execute(
+
+    def _fetch():
+        with read_engine.connect() as conn:
+            return conn.execute(
                 text("SELECT wallet_balance, status FROM tenants WHERE tenant_id = :tid LIMIT 1"),
                 {"tid": tid}
             ).fetchone()
-            if not row:
-                return False, 0.0, f"Tenant '{tid}' is not registered."
-            balance = float(row[0] or 0.0)
-            status = str(row[1] or "active").lower()
-            if status != "active":
-                return False, balance, f"Tenant account '{tid}' is currently {status}."
-            if balance < min_required:
-                return False, balance, f"Insufficient wallet balance (₹{balance:.2f}). Minimum ₹{min_required:.2f} required."
-            return True, balance, "OK"
+    try:
+        try:
+            row = _fetch()
+        except Exception as first:  # one retry: a connection blip shouldn't turn a caller away
+            print(f"[Check Wallet] retrying after: {str(first)[:120]}")
+            row = _fetch()
+        if not row:
+            return False, 0.0, f"Tenant '{tid}' is not registered."
+        balance = float(row[0] or 0.0)
+        status = str(row[1] or "active").lower()
+        if status != "active":
+            return False, balance, f"Tenant account '{tid}' is currently {status}."
+        if balance < min_required:
+            return False, balance, f"Not enough credits ({balance:.2f}). At least {min_required:.0f} credits are needed to start a call. Please recharge."
+        return True, balance, "OK"
     except Exception as e:
         # Fail closed: never place or accept billable calls when the balance can't be verified
         print(f"[Check Wallet Error] {e}")
@@ -440,7 +466,7 @@ def get_tenant_did(tenant_id: str, vendor: Optional[str] = None) -> Optional[str
     """
     tid = normalize_tenant_id(tenant_id)
     try:
-        with sync_engine.connect() as conn:
+        with read_engine.connect() as conn:
             if vendor:
                 row = conn.execute(
                     text("""

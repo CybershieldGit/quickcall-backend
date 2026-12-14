@@ -14,8 +14,9 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import text
+from sqlalchemy.exc import ProgrammingError
 
-from app.db.session import sync_engine
+from app.db.session import read_engine, sync_engine
 
 UNLIMITED = None
 
@@ -28,6 +29,7 @@ FEATURES: Dict[str, Dict[str, str]] = {
     "whatsapp_brochure": {"label": "Brochure on WhatsApp", "desc": "AI sends the brochure on WhatsApp during the call"},
     "chat_widget": {"label": "Website chat widget", "desc": "AI chat on the client's website"},
     "whatsapp_bot": {"label": "WhatsApp chatbot", "desc": "AI replies to WhatsApp messages"},
+    "workflows": {"label": "Workflows", "desc": "Automate what happens after a lead or call: CRM, Google Sheets, email, WhatsApp, Slack"},
     "api_access": {"label": "API key access", "desc": "Use the QwickCall API with an API key"},
     "byoc": {"label": "Own carrier (BYOC)", "desc": "Connect the client's own telephony account"},
 }
@@ -62,7 +64,8 @@ PLAN_PRESETS: Dict[str, Dict[str, Any]] = {
         "limits": {"max_agents": 3, "max_phone_numbers": 2, "max_concurrent_calls": 5, "max_knowledge_sources": 100,
                    "max_outbound_calls_per_day": 200, "included_minutes": 2000},
         "features": {**{k: False for k in FEATURES}, "inbound_calls": True, "outbound_calls": True, "crm_webhook": True,
-                     "human_transfer": True, "email_brochure": True, "whatsapp_brochure": True, "chat_widget": True},
+                     "human_transfer": True, "email_brochure": True, "whatsapp_brochure": True, "chat_widget": True,
+                     "workflows": True},
     },
     "business": {
         "label": "Business",
@@ -118,13 +121,19 @@ def get_entitlements(tenant_id: str, use_cache: bool = True) -> Dict[str, Any]:
                         _REFRESHING.discard(tenant_id)
                 threading.Thread(target=_refresh, daemon=True).start()
             return hit[1]
-    row = None
+    row, failed = None, False
     try:
-        with sync_engine.connect() as conn:
+        with read_engine.connect() as conn:
             row = conn.execute(text("SELECT plan, limits, features, notes, updated_by, updated_at FROM tenant_entitlements WHERE tenant_id = :t"),
                                {"t": tenant_id}).fetchone()
-    except Exception:
+    except Exception as e:
         row = None  # table not created yet -> legacy
+        failed = not isinstance(e, ProgrammingError)
+    if failed:
+        # Database blip: keep the plan we already know, and never store the "legacy" default as if it were real
+        known = _CACHE.get(tenant_id)
+        if known:
+            return known[1]
     if row:
         plan = row[0] if row[0] in PLAN_PRESETS else "starter"
         limit_over, feat_over = _json(row[1]), _json(row[2])
@@ -141,7 +150,8 @@ def get_entitlements(tenant_id: str, use_cache: bool = True) -> Dict[str, Any]:
         "notes": row[3] if row else None, "updated_by": row[4] if row else None,
         "updated_at": row[5].isoformat() + "Z" if row and hasattr(row[5], "isoformat") else (str(row[5]) if row and row[5] else None),
     }
-    _CACHE[tenant_id] = (now, ent)
+    if not failed:
+        _CACHE[tenant_id] = (now, ent)
     return ent
 
 
@@ -240,16 +250,22 @@ def usage(tenant_id: str) -> Dict[str, Any]:
     }
     now = datetime.utcnow()
     params = {"t": tenant_id, "day": now - timedelta(hours=24), "month": now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)}
+    def _num(key, v):
+        return round(float(v or 0), 1) if key == "included_minutes" else int(v or 0)
+
     try:
-        with sync_engine.connect() as conn:
-            for key, q in queries.items():
-                try:
-                    v = conn.execute(text(q), params).scalar()
-                    out[key] = round(float(v or 0), 1) if key == "included_minutes" else int(v or 0)
-                except Exception:
-                    out[key] = None
+        with read_engine.connect() as conn:
+            # One round trip for all the counters (they used to be five)
+            row = conn.execute(text("SELECT " + ", ".join(f"({q})" for q in queries.values())), params).fetchone()
+        out.update({key: _num(key, v) for key, v in zip(queries, row)})
     except Exception:
-        pass
+        # One bad counter must not hide the rest
+        for key, q in queries.items():
+            try:
+                with read_engine.connect() as conn:
+                    out[key] = _num(key, conn.execute(text(q), params).scalar())
+            except Exception:
+                out[key] = None
     return out
 
 

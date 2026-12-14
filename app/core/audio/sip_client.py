@@ -173,6 +173,8 @@ class AsteriskSipClient:
         self.username = username or settings.RPDIGITAL_SIP_USER
         self.password = password or settings.RPDIGITAL_SIP_PASSWORD
         self.did_number = did_number or settings.RPDIGITAL_DID_NUMBER
+        # A client started for a specific extension keeps its own credentials; only the main line follows .env
+        self._own_credentials = bool(username)
 
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
         self.is_registered = False
@@ -198,6 +200,10 @@ class AsteriskSipClient:
 
     def _reload_env_config(self):
         """Dynamically re-reads Asterisk credentials from environment or .env without crashing in containers."""
+        if self._own_credentials:
+            # Extension-specific line (number pool): .env holds the main line's login, which would replace this
+            # extension's own and register it as the main extension instead.
+            return
         self.username = os.getenv("RPDIGITAL_SIP_USER") or getattr(settings, "RPDIGITAL_SIP_USER", "") or self.username
         self.password = os.getenv("RPDIGITAL_SIP_PASSWORD") or getattr(settings, "RPDIGITAL_SIP_PASSWORD", "") or self.password
         self.did_number = os.getenv("RPDIGITAL_DID_NUMBER") or getattr(settings, "RPDIGITAL_DID_NUMBER", "") or self.did_number
@@ -447,7 +453,14 @@ class AsteriskSipClient:
                 # 4xx / 5xx / 6xx (Call Failed / Rejected / Busy)
                 elif msg.status_code >= 400:
                     _log_sip(f"[AsteriskSIP] ❌ Outbound call {call_id} failed with status {msg.status_code}: {msg.reason_phrase}")
-                    ob["failure_error"] = f"{msg.status_code} {msg.reason_phrase}"
+                    # The carrier's reason for refusing (e.g. "Reason: Q.850;cause=21") is what RP Digital support needs;
+                    # the status line alone ("603 Decline") doesn't say why.
+                    why = "; ".join(f"{h}: {msg.get_header(h)}" for h in
+                                    ("reason", "warning", "x-asterisk-hangupcause", "x-asterisk-hangupcausecode")
+                                    if msg.get_header(h))
+                    if why:
+                        _log_sip(f"[AsteriskSIP]    carrier reason: {why}")
+                    ob["failure_error"] = f"{msg.status_code} {msg.reason_phrase}" + (f" ({why})" if why else "")
                     early_evt = ob.get("early_media_event")
                     if early_evt and not early_evt.is_set():
                         early_evt.set()
@@ -1046,6 +1059,11 @@ class AsteriskSipClient:
             _log_sip(f"[AsteriskSIP] Bridge ended for call {call_id}")
             await self.hangup_call(call_id)
 
+    def can_present(self, caller_id: Optional[str]) -> bool:
+        """RP Digital only lets an extension send the DID assigned to it (e.g. extension 08239 -> 917935486072);
+        any other caller ID is declined with 603. Unknown on either side: allowed, as before."""
+        return not caller_id or not self.did_number or same_number(caller_id, self.did_number)
+
     async def make_outbound_call(
         self,
         target_phone: str,
@@ -1057,6 +1075,8 @@ class AsteriskSipClient:
         Initiates an outbound SIP call via RP Digital Asterisk PBX with WebRTC AI voice bridge.
         call_context (e.g. CRM lead details) is handed to the voice agent when the call connects.
         """
+        if not self.can_present(caller_id):
+            raise CallerIdNotOnExtension(caller_id_problem(caller_id, self))
         if not self.ws or not self.is_running or not self.is_registered:
             raise RuntimeError(f"RP Digital Asterisk client ({self.username}) is not currently registered.")
 
@@ -1189,6 +1209,23 @@ class AsteriskSipClient:
 # ─────────────────────────────────────────────────────────────────────────────
 _SIP_CLIENT_INSTANCE: Optional[AsteriskSipClient] = None
 _SIP_CLIENTS: Dict[str, AsteriskSipClient] = {}
+
+class CallerIdNotOnExtension(RuntimeError):
+    """The number to show as caller ID isn't the one RP Digital assigned to this SIP extension."""
+
+
+def caller_id_problem(caller_id: Optional[str], client: "AsteriskSipClient") -> str:
+    return (f"Number {caller_id} has no RP Digital extension of its own: the line it would go out on (extension "
+            f"{client.username}) is assigned {client.did_number} in RP Digital, which declines any other caller ID. "
+            f"Create an RP Digital member/extension for {caller_id} and enter its SIP extension and password for this "
+            "number in the number pool.")
+
+
+def same_number(a: Optional[str], b: Optional[str]) -> bool:
+    """Same phone number regardless of +91 / 91 / 0 prefixes and spacing."""
+    da, db = re.sub(r"\D", "", a or "")[-10:], re.sub(r"\D", "", b or "")[-10:]
+    return bool(da) and da == db
+
 
 def get_asterisk_sip_client(did_or_user: Optional[str] = None) -> AsteriskSipClient:
     """

@@ -2,6 +2,8 @@
 RAG Engine — Embedding & Vector Search
 Fast in-memory caching + sentence-transformers (all-MiniLM-L6-v2)
 """
+import threading
+from collections import OrderedDict
 import json
 import numpy as np
 from typing import List, Dict, Any, Optional
@@ -210,12 +212,15 @@ def rerank_chunks(query: str, candidate_chunks: List[Dict[str, Any]], top_k: int
     return reranked[:top_k]
 
 
-def warmup_rag(tenant_id: str = "cloudintellect"):
+def warmup_rag(tenant_id: str):
     """
     Pre-warm the embedding model, neural reranker, and cache all tenant chunks in RAM.
     Eliminates cold-start latency entirely during phone calls.
     """
     global _TENANT_CHUNKS_CACHE
+    if not tenant_id or not str(tenant_id).strip():
+        return
+    tenant_id = str(tenant_id).strip()
     print("🚀 Warming up RAG engine & Neural Re-ranker...")
     _get_embed_model()
     _get_reranker_model()
@@ -268,7 +273,33 @@ def warmup_rag(tenant_id: str = "cloudintellect"):
         print(f"⚠️ Failed to cache knowledge chunks: {e}")
 
 
+# The reranker costs ~120 ms of CPU per question and callers ask the same things ("fees kitni hai?"). An entry is valid
+# only for the exact chunk list it was computed from, so updating a client's knowledge drops its old results.
+_SEARCH_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_SEARCH_CACHE_MAX = 2000
+_SEARCH_CACHE_LOCK = threading.Lock()
+
+
 def search_knowledge(tenant_id: str, query: str, top_k: int = 4, candidate_pool_size: int = 14) -> List[Dict[str, Any]]:
+    tid = str(tenant_id or "").strip()
+    key = (tid, " ".join((query or "").lower().split())[:500], top_k, candidate_pool_size)
+    with _SEARCH_CACHE_LOCK:
+        hit = _SEARCH_CACHE.get(key)
+        if hit and hit[0] is _TENANT_CHUNKS_CACHE.get(tid):
+            _SEARCH_CACHE.move_to_end(key)
+            return [dict(c) for c in hit[1]]
+    chunks_before = _TENANT_CHUNKS_CACHE.get(tid)
+    results = _search_knowledge_uncached(tenant_id, query, top_k, candidate_pool_size)
+    chunks = _TENANT_CHUNKS_CACHE.get(tid)
+    if results and chunks is not None and (chunks_before is None or chunks_before is chunks):
+        with _SEARCH_CACHE_LOCK:
+            _SEARCH_CACHE[key] = (chunks, [dict(c) for c in results])
+            while len(_SEARCH_CACHE) > _SEARCH_CACHE_MAX:
+                _SEARCH_CACHE.popitem(last=False)
+    return results
+
+
+def _search_knowledge_uncached(tenant_id: str, query: str, top_k: int, candidate_pool_size: int) -> List[Dict[str, Any]]:
     """
     Two-Stage Hybrid Search & Neural Re-ranking:
     - Stage 1: Dense Vector Retrieval + Lexical Candidate Selection from RAM (under 2ms)
@@ -276,6 +307,9 @@ def search_knowledge(tenant_id: str, query: str, top_k: int = 4, candidate_pool_
     Returns the top_k most accurately grounded knowledge chunks.
     """
     global _TENANT_CHUNKS_CACHE
+    if not tenant_id or not str(tenant_id).strip():
+        return []
+    tenant_id = str(tenant_id).strip()
     chunks = _TENANT_CHUNKS_CACHE.get(tenant_id)
     if chunks is None:
         # Load cache if not already loaded
@@ -329,6 +363,9 @@ def get_tenant_knowledge_text(tenant_id: str) -> str:
     Operates in 0ms without loading heavy SentenceTransformer PyTorch models.
     """
     global _TENANT_TEXT_CACHE
+    if not tenant_id or not str(tenant_id).strip():
+        return ""
+    tenant_id = str(tenant_id).strip()
     if tenant_id in _TENANT_TEXT_CACHE and _TENANT_TEXT_CACHE[tenant_id] is not None:
         return _TENANT_TEXT_CACHE[tenant_id]
 

@@ -43,7 +43,7 @@ class SubClientCreateRequest(BaseModel):
     reseller_id: Optional[str] = None
     business_name: str
     email: str
-    password: str
+    password: Optional[str] = None  # not used: the client sets their own password from the welcome email
     retail_rate_per_min: float = 5.00
     plan: str = "starter"  # starter | growth | enterprise
     initial_wallet_balance: float = 500.0
@@ -253,7 +253,6 @@ def list_sub_clients(reseller_id: Optional[str] = None, auth: Dict[str, Any] = D
 @reseller_guard.post("/clients")
 def create_sub_client(req: SubClientCreateRequest, auth: Dict[str, Any] = Depends(get_current_reseller)):
     reseller_id = _own_reseller_id(auth, req.reseller_id)
-    password = validate_new_password(req.password)
     """
     Onboards a new client business under this reseller.
     Automatically assigns an available DID from phone_number_pool.
@@ -317,7 +316,7 @@ def create_sub_client(req: SubClientCreateRequest, auth: Dict[str, Any] = Depend
             "tid": tenant_id,
             "name": req.business_name,
             "email": req.email,
-            "pwd": hash_password(password),
+            "pwd": None,  # the client chooses their password from the welcome email
             "key": api_key,
             "plan": req.plan,
             "rid": reseller_id,
@@ -375,8 +374,8 @@ def create_sub_client(req: SubClientCreateRequest, auth: Dict[str, Any] = Depend
 
         # Invalidate in-memory caches
         try:
-            from app.core.tenant_service import _TENANT_CONFIG_CACHE, set_did_tenant_mapping
-            _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+            from app.core.tenant_service import clear_tenant_config_cache, set_did_tenant_mapping
+            clear_tenant_config_cache(tenant_id)
             if assigned_did:
                 set_did_tenant_mapping(assigned_did, tenant_id)
         except Exception:
@@ -384,9 +383,15 @@ def create_sub_client(req: SubClientCreateRequest, auth: Dict[str, Any] = Depend
 
         margin = round(max(0.0, req.retail_rate_per_min - float(reseller[1])), 2)
 
+        # No password is set for the client: they choose one from the welcome email
+        from app.services.tenant import account_links
+        invite = account_links.send_welcome(tenant_id, req.email, req.business_name, invited_by=f"partner:{reseller_id}")
+
         return {
             "status": "success",
-            "message": f"Client '{req.business_name}' onboarded successfully!",
+            "message": (f"Client created. We emailed {req.email} a link to set their password." if invite["sent"]
+                        else "Client created, but the welcome email couldn't be sent. Copy the setup link and send it to them."),
+            "invite": invite,
             "client": {
                 "tenant_id": tenant_id,
                 "business_name": req.business_name,
@@ -399,6 +404,23 @@ def create_sub_client(req: SubClientCreateRequest, auth: Dict[str, Any] = Depend
                 "api_key": api_key
             }
         }
+
+
+@reseller_guard.post("/clients/{tenant_id}/login-link")
+def reseller_send_login_link(tenant_id: str, reseller_id: Optional[str] = None, auth: Dict[str, Any] = Depends(get_current_reseller)):
+    """Emails one of this partner's clients a fresh link to set their password."""
+    from app.services.tenant import account_links
+    rid = _own_reseller_id(auth, reseller_id)
+    with sync_engine.connect() as conn:
+        t = conn.execute(text("SELECT tenant_id, email, business_name FROM tenants WHERE tenant_id = :tid AND reseller_id = :rid"),
+                         {"tid": tenant_id, "rid": rid}).fetchone()
+    if not t:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    if not t[1] or "@" not in t[1]:
+        raise HTTPException(status_code=400, detail="This client has no email address on file.")
+    res = account_links.send_welcome(t[0], t[1], t[2], invited_by=f"partner:{rid}")
+    return {"status": "success", "email": t[1], **res,
+            "message": f"Password link sent to {t[1]}." if res["sent"] else "Couldn't send the email. Copy the link and send it to them yourself."}
 
 
 @reseller_guard.post("/clients/{tenant_id}/rate")
@@ -458,14 +480,12 @@ def topup_sub_client_wallet(tenant_id: str, req: SubClientTopupRequest, auth: Di
         if res.rowcount == 0:
             conn.rollback()
             raise HTTPException(status_code=404, detail="Client tenant not found.")
+        from app.services.tenant.credits import record as record_credits
+        new_bal = record_credits(conn, tenant_id, "topup", req.amount, note="Credits added by your partner",
+                                 actor=str(tenant_row[0] or "partner"))
         conn.commit()
 
-        new_bal = conn.execute(
-            text("SELECT wallet_balance FROM tenants WHERE tenant_id = :tid"),
-            {"tid": tenant_id}
-        ).scalar() or 0.0
-
-        return {"status": "success", "message": f"Added ₹{req.amount:.2f} to client balance.", "new_balance": round(new_bal, 2)}
+        return {"status": "success", "message": f"Added {req.amount:g} credits.", "new_balance": round(new_bal, 2)}
 
 
 # -----------------------------------------------------------------------------

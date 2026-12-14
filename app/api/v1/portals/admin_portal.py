@@ -8,10 +8,10 @@ Handles:
 - Global Telephony Pool Inventory (Add & allocate DIDs)
 """
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 import hmac
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends, Request, File, UploadFile, Form
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import text
 
@@ -61,7 +61,7 @@ class DirectClientCreateRequest(BaseModel):
 class AdminTenantCreateRequest(BaseModel):
     business_name: str
     email: str
-    password: str
+    password: Optional[str] = None  # not used: the client sets their own password from the welcome email
     reseller_id: Optional[str] = None  # None or empty string for direct client
     plan: str = "growth"  # starter | growth | enterprise
     rate_per_min: float = 5.00
@@ -69,6 +69,18 @@ class AdminTenantCreateRequest(BaseModel):
     did_number: Optional[str] = None
     advisor_name: Optional[str] = "Customer Advisor"
     escalation_number: Optional[str] = None
+    agent_role: Optional[str] = "Customer Support Advisor"
+    agent_persona: Optional[str] = None
+    agent_greeting: Optional[str] = None
+    agent_language: str = "en-IN"
+
+
+class EnhancePromptRequest(BaseModel):
+    prompt: str = ""
+    business_name: str = ""
+    agent_name: str = "Aanya"
+    role_title: str = "Customer Advisor"
+    language: str = "en-IN"
 
 class TenantRateUpdateRequest(BaseModel):
     rate_per_min: float
@@ -227,6 +239,87 @@ def get_global_overview(admin_user: Dict[str, Any] = Depends(get_current_admin))
                 "default_retail_rate": settings.DEFAULT_DIRECT_RETAIL_RATE_PER_MIN
             },
             "recent_transactions": transactions
+        }
+
+
+@admin_guard.get("/overview/charts")
+def get_overview_charts(days: int = 30):
+    """Data for the admin overview charts: daily activity, credit used per client,
+    usage per partner, call outcomes and caller mood."""
+    days = max(7, min(int(days or 30), 365))
+    with sync_engine.connect() as conn:
+        call_rows = conn.execute(text("""
+            SELECT DATE(start_time) AS d, COUNT(*), COALESCE(SUM(duration), 0)
+            FROM calls
+            WHERE start_time >= CURRENT_DATE - (:days - 1) * INTERVAL '1 day'
+            GROUP BY 1
+        """), {"days": days}).fetchall()
+        bill_rows = conn.execute(text("""
+            SELECT DATE(timestamp) AS d, COALESCE(SUM(client_charged), 0), COALESCE(SUM(owner_net_profit), 0)
+            FROM billing_transactions
+            WHERE timestamp >= CURRENT_DATE - (:days - 1) * INTERVAL '1 day'
+            GROUP BY 1
+        """), {"days": days}).fetchall()
+        calls_by_day = {r[0]: (int(r[1] or 0), float(r[2] or 0)) for r in call_rows}
+        bill_by_day = {r[0]: (float(r[1] or 0), float(r[2] or 0)) for r in bill_rows}
+        today = datetime.utcnow().date()
+        daily = []
+        for i in range(days - 1, -1, -1):
+            d = today - timedelta(days=i)
+            c, sec = calls_by_day.get(d, (0, 0.0))
+            rev, prof = bill_by_day.get(d, (0.0, 0.0))
+            daily.append({"date": d.isoformat(), "calls": c, "minutes": round(sec / 60.0, 1),
+                          "revenue": round(rev, 2), "profit": round(prof, 2)})
+
+        tenant_rows = conn.execute(text("""
+            SELECT t.tenant_id, t.business_name, t.status, t.plan, t.wallet_balance,
+                   t.reseller_id, r.company_name,
+                   (SELECT COALESCE(SUM(b.client_charged), 0) FROM billing_transactions b WHERE b.tenant_id = t.tenant_id),
+                   (SELECT COUNT(*) FROM calls c WHERE c.tenant_id = t.tenant_id),
+                   (SELECT COALESCE(SUM(c.duration), 0) FROM calls c WHERE c.tenant_id = t.tenant_id)
+            FROM tenants t
+            LEFT JOIN resellers r ON r.reseller_id = t.reseller_id
+        """)).fetchall()
+        clients = [{
+            "tenant_id": r[0], "name": r[1] or r[0], "status": r[2] or "active", "plan": r[3] or "starter",
+            "wallet_balance": round(float(r[4] or 0), 2), "reseller_id": r[5],
+            "reseller_name": r[6] if r[5] else "Direct",
+            "credit_used": round(float(r[7] or 0), 2), "calls": int(r[8] or 0),
+            "minutes": round(float(r[9] or 0) / 60.0, 1),
+        } for r in tenant_rows]
+
+        partners: Dict[str, Dict[str, Any]] = {}
+        for c in clients:
+            key = c["reseller_id"] or "direct"
+            p = partners.setdefault(key, {"id": key, "name": c["reseller_name"], "clients": 0,
+                                          "minutes": 0.0, "calls": 0, "credit_used": 0.0})
+            p["clients"] += 1
+            p["minutes"] = round(p["minutes"] + c["minutes"], 1)
+            p["calls"] += c["calls"]
+            p["credit_used"] = round(p["credit_used"] + c["credit_used"], 2)
+        for r in conn.execute(text("SELECT reseller_id, company_name FROM resellers")).fetchall():
+            partners.setdefault(r[0], {"id": r[0], "name": r[1] or r[0], "clients": 0,
+                                       "minutes": 0.0, "calls": 0, "credit_used": 0.0})
+
+        # Test Lab sessions (sim_*) and old script/benchmark rows that were never closed get their own buckets
+        # instead of reading as "missing" data.
+        bucket = """CASE
+            WHEN call_id LIKE 'sim\\_%' AND ({col} IS NULL OR {col} = 'test_lab') THEN 'test_lab'
+            WHEN end_time IS NULL THEN 'dev_test'
+            ELSE {col} END"""
+
+        def counts(col: str):
+            rows = conn.execute(text(f"SELECT {bucket.format(col=col)} AS b, COUNT(*) FROM calls GROUP BY 1 ORDER BY 2 DESC")).fetchall()
+            return [{"label": r[0] or "Not recorded", "count": int(r[1])} for r in rows]
+
+        return {
+            "status": "success",
+            "days": days,
+            "daily": daily,
+            "clients": clients,
+            "partners": sorted(partners.values(), key=lambda x: -x["credit_used"]),
+            "outcomes": counts("outcome_tag"),
+            "sentiment": counts("caller_sentiment"),
         }
 
 
@@ -412,14 +505,69 @@ def list_all_tenants():
                 "reseller_name": r[10] or "Direct Client (Platform)",
                 "assigned_numbers": r[11] or "Unassigned",
                 "total_calls": r[12] or 0,
-                "total_airtime_minutes": round(total_sec / 60.0, 1)
+                "total_airtime_minutes": round(total_sec / 60.0, 1),
+                "admin_workspace_access": r[0] in _admin_workspace_tenants(),
             })
 
         return {"status": "success", "tenants": tenants}
 
 
+def _admin_workspace_tenants() -> set:
+    return {t.strip() for t in (settings.ADMIN_WORKSPACE_TENANTS or "").split(",") if t.strip()}
+
+
+@admin_guard.post("/tenants/{tenant_id}/workspace-session")
+def admin_open_workspace(tenant_id: str, admin_user: Dict[str, Any] = Depends(get_current_admin)):
+    """Gives the admin a short-lived sign-in to one client's workspace. Only clients listed in
+    ADMIN_WORKSPACE_TENANTS; every other client's workspace stays closed to the admin."""
+    if tenant_id not in _admin_workspace_tenants():
+        raise HTTPException(status_code=403, detail="Admin access to this client's workspace is not enabled.")
+    with sync_engine.connect() as conn:
+        t = conn.execute(text("SELECT tenant_id, business_name, status FROM tenants WHERE tenant_id = :tid"),
+                         {"tid": tenant_id}).fetchone()
+    if not t:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    if t[2] in ("suspended", "terminated"):
+        raise HTTPException(status_code=409, detail=f"This client is {t[2]}; activate it before opening the workspace.")
+    by = str(admin_user.get("email") or admin_user.get("sub") or "admin")
+    print(f"[Admin] {by} opened the workspace of {t[0]} ({t[1]})")
+    token = create_access_token(
+        {"sub": t[0], "tenant_id": t[0], "role": "tenant", "opened_by_admin": by},
+        expires_delta=timedelta(hours=2),
+    )
+    return {"status": "success", "token": token, "tenant_id": t[0], "business_name": t[1]}
+
+
+@admin_guard.post("/enhance-prompt")
+def admin_enhance_prompt(req: EnhancePromptRequest, admin_user: Dict[str, Any] = Depends(get_current_admin)):
+    """Enhances a draft voice agent persona & greeting using LLM."""
+    from app.services.ai.prompt_enhancer import enhance_agent_prompt
+    return enhance_agent_prompt(
+        prompt=req.prompt,
+        business_name=req.business_name,
+        agent_name=req.agent_name,
+        role_title=req.role_title,
+        language=req.language,
+    )
+
+
+@admin_guard.post("/tenants/{tenant_id}/login-link")
+def admin_send_login_link(tenant_id: str, admin_user: Dict[str, Any] = Depends(get_current_admin)):
+    """Emails the client a fresh link to set their password (a welcome link that also works as a reset)."""
+    from app.services.tenant import account_links
+    with sync_engine.connect() as conn:
+        t = conn.execute(text("SELECT tenant_id, email, business_name FROM tenants WHERE tenant_id = :tid"), {"tid": tenant_id}).fetchone()
+    if not t:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    if not t[1] or "@" not in t[1]:
+        raise HTTPException(status_code=400, detail="This client has no email address on file.")
+    res = account_links.send_welcome(t[0], t[1], t[2], invited_by=str(admin_user.get("email") or "admin"))
+    return {"status": "success", "email": t[1], **res,
+            "message": f"Password link sent to {t[1]}." if res["sent"] else "Couldn't send the email. Copy the link and send it to them yourself."}
+
+
 @admin_guard.post("/tenants")
-def admin_create_tenant(req: AdminTenantCreateRequest):
+def admin_create_tenant(req: AdminTenantCreateRequest, admin_user: Dict[str, Any] = Depends(get_current_admin)):
     """
     Onboards a new tenant directly from Admin Panel.
     Can be assigned to a Reseller Partner or direct to Platform.
@@ -463,7 +611,7 @@ def admin_create_tenant(req: AdminTenantCreateRequest):
             "tid": tenant_id,
             "name": req.business_name,
             "email": req.email,
-            "pwd": hash_password(validate_new_password(req.password)),
+            "pwd": None,  # the client chooses their password from the welcome email
             "key": api_key,
             "plan": req.plan,
             "rid": reseller_id,
@@ -484,13 +632,19 @@ def admin_create_tenant(req: AdminTenantCreateRequest):
             WHERE number = :num
         """), {"tid": tenant_id, "num": assigned_did})
 
-        # Insert TenantConfig
-        advisor = req.advisor_name or "Customer Advisor"
+        # Insert TenantConfig + First AI Agent
+        advisor = (req.advisor_name or "Customer Advisor").strip()
+        agent_role = (req.agent_role or "Customer Support Advisor").strip()
         esc_num = req.escalation_number or getattr(settings, "DEFAULT_ESCALATION_NUMBER", "+917022721098")
-        persona = (
-            f"You are '{advisor}', the AI customer advisor for {req.business_name}. "
+        persona = (req.agent_persona or "").strip() or (
+            f"You are '{advisor}', the {agent_role} for {req.business_name}. "
             f"Greet callers warmly, answer questions accurately, and assist with their inquiries."
         )
+        greeting = (req.agent_greeting or "").strip() or (
+            f"Hello! This is {advisor} from {req.business_name}. How can I help you today?"
+        )
+        agent_lang = (req.agent_language or "en-IN").strip()
+        first_agent_id = f"ag_{uuid.uuid4().hex[:12]}"
         import json
         conn.execute(text("""
             INSERT INTO tenant_config (config_id, tenant_id, version, persona, business_rules, escalation_number, guardrail_topics, is_active)
@@ -500,25 +654,48 @@ def admin_create_tenant(req: AdminTenantCreateRequest):
             "cfg_id": f"cfg_{tenant_id}",
             "tid": tenant_id,
             "persona": persona,
-            "rules": json.dumps({"advisor_name": advisor}),
+            "rules": json.dumps({"advisor_name": advisor, "greeting": greeting, "role_title": agent_role}),
             "esc_num": esc_num
         })
+        conn.execute(text("""
+            INSERT INTO agents (agent_id, tenant_id, name, role_title, persona, greeting, escalation_number, voice_id, language, is_default, is_active)
+            VALUES (:aid, :tid, :aname, :arole, :persona, :greeting, :esc_num, 'en-IN-NeerjaNeural', :lang, true, true)
+        """), {
+            "aid": first_agent_id,
+            "tid": tenant_id,
+            "aname": advisor,
+            "arole": agent_role,
+            "persona": persona,
+            "greeting": greeting,
+            "esc_num": esc_num,
+            "lang": agent_lang,
+        })
+        conn.execute(
+            text("UPDATE tenant_phone_numbers SET assigned_agent_id = :aid WHERE number = :num AND tenant_id = :tid"),
+            {"aid": first_agent_id, "num": assigned_did, "tid": tenant_id},
+        )
         conn.commit()
 
         from app.services.tenant.entitlements import assign_plan_for_new_tenant
         assign_plan_for_new_tenant(tenant_id, req.plan or "starter", updated_by="admin")
 
         try:
-            from app.core.tenant_service import _TENANT_CONFIG_CACHE, set_did_tenant_mapping
-            _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+            from app.core.tenant_service import clear_tenant_config_cache, set_did_tenant_mapping
+            clear_tenant_config_cache(tenant_id)
             if assigned_did:
                 set_did_tenant_mapping(assigned_did, tenant_id)
         except Exception:
             pass
 
+        # No password is set for the client: they choose one from the welcome email
+        from app.services.tenant import account_links
+        invite = account_links.send_welcome(tenant_id, req.email, req.business_name, invited_by=str(admin_user.get("email") or "admin"))
+
         return {
             "status": "success",
-            "message": f"Tenant '{req.business_name}' onboarded successfully!",
+            "message": (f"Client created. We emailed {req.email} a link to set their password." if invite["sent"]
+                        else "Client created, but the welcome email couldn't be sent. Copy the setup link and send it to them."),
+            "invite": invite,
             "tenant": {
                 "tenant_id": tenant_id,
                 "business_name": req.business_name,
@@ -541,11 +718,14 @@ def topup_tenant_wallet_admin(tenant_id: str, req: WalletTopupRequest, admin_use
             text("UPDATE tenants SET wallet_balance = wallet_balance + :amt WHERE tenant_id = :tid"),
             {"amt": req.amount, "tid": tenant_id}
         )
-        conn.commit()
         if res.rowcount == 0:
+            conn.rollback()
             raise HTTPException(status_code=404, detail="Tenant not found.")
-        new_bal = conn.execute(text("SELECT wallet_balance FROM tenants WHERE tenant_id = :tid"), {"tid": tenant_id}).scalar() or 0.0
-        return {"status": "success", "message": f"Added ₹{req.amount:.2f} to tenant balance.", "new_balance": round(new_bal, 2)}
+        from app.services.tenant.credits import record as record_credits
+        new_bal = record_credits(conn, tenant_id, "topup", req.amount, note="Credits added by QwickCall admin",
+                                 actor=str(admin_user.get("sub") or admin_user.get("email") or "admin"))
+        conn.commit()
+        return {"status": "success", "message": f"Added {req.amount:g} credits.", "new_balance": round(new_bal, 2)}
 
 
 @admin_guard.post("/tenants/{tenant_id}/rate")
@@ -581,6 +761,142 @@ def update_tenant_password(tenant_id: str, req: PasswordUpdateRequest, admin_use
         )
         conn.commit()
     return {"status": "success", "message": f"Password successfully updated for tenant '{tenant[1]}' ({tenant_id})."}
+
+
+class TenantStatusUpdateRequest(BaseModel):
+    status: str  # active | suspended | terminated
+
+
+@admin_guard.post("/tenants/{tenant_id}/status")
+def update_tenant_status(
+    tenant_id: str,
+    req: TenantStatusUpdateRequest,
+    admin_user: Dict[str, Any] = Depends(get_current_admin),
+):
+    """SuperAdmin suspends, terminates, or reactivates a tenant workspace."""
+    new_status = (req.status or "").strip().lower()
+    if new_status not in ("active", "suspended", "terminated"):
+        raise HTTPException(status_code=400, detail="Status must be 'active', 'suspended', or 'terminated'.")
+    with sync_engine.connect() as conn:
+        tenant = conn.execute(
+            text("SELECT tenant_id, business_name FROM tenants WHERE tenant_id = :tid"),
+            {"tid": tenant_id},
+        ).fetchone()
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Tenant workspace not found.")
+
+        conn.execute(
+            text("UPDATE tenants SET status = :st WHERE tenant_id = :tid"),
+            {"st": new_status, "tid": tenant_id},
+        )
+        if new_status in ("suspended", "terminated"):
+            conn.execute(text("UPDATE agents SET is_active = false WHERE tenant_id = :tid"), {"tid": tenant_id})
+            if new_status == "terminated":
+                conn.execute(
+                    text("UPDATE tenant_phone_numbers SET is_active = false WHERE tenant_id = :tid"),
+                    {"tid": tenant_id},
+                )
+                conn.execute(
+                    text(
+                        "UPDATE phone_number_pool SET status = 'available', assigned_tenant_id = NULL "
+                        "WHERE assigned_tenant_id = :tid"
+                    ),
+                    {"tid": tenant_id},
+                )
+                try:
+                    with sync_engine.connect() as wconn:
+                        wconn.execute(
+                            text("UPDATE workflows SET enabled = false WHERE tenant_id = :tid"),
+                            {"tid": tenant_id},
+                        )
+                        wconn.commit()
+                except Exception:
+                    pass
+        else:
+            conn.execute(text("UPDATE agents SET is_active = true WHERE tenant_id = :tid"), {"tid": tenant_id})
+        conn.commit()
+
+    from app.core.tenant_service import clear_did_cache, clear_agent_cache
+    clear_did_cache()
+    clear_agent_cache()
+    from app.core.auth import invalidate_tenant_auth_cache
+    invalidate_tenant_auth_cache(tenant_id)
+    return {
+        "status": "success",
+        "tenant_id": tenant_id,
+        "tenant_status": new_status,
+        "message": f"Client '{tenant[1]}' ({tenant_id}) marked as {new_status}.",
+    }
+
+
+@admin_guard.delete("/tenants/{tenant_id}")
+def terminate_tenant_admin(tenant_id: str, admin_user: Dict[str, Any] = Depends(get_current_admin)):
+    """Convenience DELETE route to terminate a tenant workspace."""
+    return update_tenant_status(tenant_id, TenantStatusUpdateRequest(status="terminated"), admin_user)
+
+
+@admin_guard.post("/tenants/{tenant_id}/onboard-knowledge")
+def admin_onboard_tenant_knowledge(
+    tenant_id: str,
+    file: Optional[UploadFile] = File(None),
+    website_url: Optional[str] = Form(None),
+    admin_user: Dict[str, Any] = Depends(get_current_admin),
+):
+    """Ingests initial PDF and/or website knowledge for a newly onboarded tenant."""
+    import json
+    import re
+    from urllib.parse import urlparse
+    from app.services.knowledge.pdf_processor import extract_text_from_pdf, chunk_business_knowledge
+    from app.services.knowledge import rag_engine
+    from app.api.v1.portals.tenant_portal import _read_pdf_upload, _safe_fetch_html
+
+    with sync_engine.connect() as conn:
+        exists = conn.execute(text("SELECT 1 FROM tenants WHERE tenant_id = :tid"), {"tid": tenant_id}).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Tenant workspace not found.")
+
+    ingested_chunks = 0
+    if file is not None and file.filename:
+        content = _read_pdf_upload(file)
+        raw_text = extract_text_from_pdf(content)
+        if not raw_text or len(raw_text.strip()) < 50:
+            raise HTTPException(status_code=400, detail="No readable text found in PDF.")
+        doc_id = f"[Slot 1 (Overview)] {file.filename}"
+        chunks = chunk_business_knowledge(raw_text, tenant_id=tenant_id, source_doc=doc_id)
+        with sync_engine.connect() as conn:
+            for c in chunks:
+                conn.execute(
+                    text("INSERT INTO knowledge_chunks (chunk_id, tenant_id, source_doc, chunk_text, embedding) VALUES (:cid, :tid, :doc, :txt, :emb)"),
+                    {"cid": uuid.uuid4().hex, "tid": tenant_id, "doc": doc_id, "txt": c["chunk_text"], "emb": json.dumps(c["embedding"])},
+                )
+            conn.commit()
+        ingested_chunks += len(chunks)
+
+    if website_url and website_url.strip():
+        url = website_url.strip()
+        if not url.startswith("http://") and not url.startswith("https://"):
+            url = "https://" + url
+        html_text = _safe_fetch_html(url)
+        cleaned_html = re.sub(r'<(script|style|noscript)[^>]*>.*?</\1>', ' ', html_text, flags=re.DOTALL | re.IGNORECASE)
+        clean_text = re.sub(r'\n+', '\n', re.sub(r'[ \t]+', ' ', re.sub(r'<[^>]+>', ' ', cleaned_html))).strip()
+        if len(clean_text) >= 100:
+            parsed = urlparse(url)
+            doc_label = f"[Website] {parsed.netloc}{parsed.path[:20]}"
+            chunks = chunk_business_knowledge(clean_text[:15000], tenant_id=tenant_id, source_doc=doc_label)
+            with sync_engine.connect() as conn:
+                for c in chunks:
+                    conn.execute(
+                        text("INSERT INTO knowledge_chunks (chunk_id, tenant_id, source_doc, chunk_text, embedding) VALUES (:cid, :tid, :doc, :txt, :emb)"),
+                        {"cid": uuid.uuid4().hex, "tid": tenant_id, "doc": doc_label, "txt": c["chunk_text"], "emb": json.dumps(c["embedding"])},
+                    )
+                conn.commit()
+            ingested_chunks += len(chunks)
+
+    if ingested_chunks > 0:
+        rag_engine._TENANT_TEXT_CACHE.pop(tenant_id, None)
+        rag_engine.warmup_rag(tenant_id)
+
+    return {"status": "success", "chunks_ingested": ingested_chunks}
 
 
 @admin_guard.get("/direct-clients")

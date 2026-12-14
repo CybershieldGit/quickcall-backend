@@ -122,7 +122,7 @@ def test_wallet_guardrail_rejection():
         assert not ok, "Expected check_tenant_wallet_balance to fail for 0 balance"
         assert bal == 0.0, f"Expected 0.0 balance, got {bal}"
 
-        token = create_access_token({"sub": "admin_root", "role": "superadmin"})
+        token = create_access_token({"role": "tenant", "tenant_id": test_tid})
         res = client.post(
             "/api/call/outbound",
             json={"phone_number": "+919876543210", "tenant_id": test_tid},
@@ -153,6 +153,36 @@ def test_tts_lru_cache_bounds():
     assert "test_cache_entry_0" not in _AUDIO_CHUNK_CACHE, "Oldest entry 0 was not evicted"
     assert f"test_cache_entry_{MAX_TTS_CACHE_ENTRIES + 19}" in _AUDIO_CHUNK_CACHE, "Newest entry missing"
     print("✅ TTS LRU cache bounds verified.")
+
+
+def test_cross_tenant_rag_and_workspace_isolation():
+    print("Testing strict cross-tenant workspace & RAG isolation...")
+    from app.core.auth import create_access_token
+    from app.services.knowledge import rag_engine
+
+    token_a = create_access_token({"role": "tenant", "tenant_id": "tenant_alpha_iso"})
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+
+    # 1. Tenant A cannot access Tenant B's knowledge, agents, or analytics
+    r1 = client.get("/api/v1/tenant/knowledge?tenant_id=cloudintellect", headers=headers_a)
+    assert r1.status_code == 403, f"Expected 403 for cross-tenant knowledge, got {r1.status_code}"
+
+    r2 = client.get("/api/v1/tenant/cloudintellect/agents", headers=headers_a)
+    assert r2.status_code == 403, f"Expected 403 for cross-tenant agents, got {r2.status_code}"
+
+    r3 = client.get("/api/analytics/overview?tenant_id=cloudintellect", headers=headers_a)
+    assert r3.status_code == 403, f"Expected 403 for cross-tenant analytics, got {r3.status_code}"
+
+    # 2. RAG search for Tenant A returns 0 chunks from Tenant B (cloudintellect)
+    res_a = rag_engine.search_knowledge("tenant_alpha_iso", "Salesforce fees", top_k=3)
+    assert res_a == [], f"Expected empty RAG for isolated tenant without chunks, got {res_a}"
+
+    # 3. SuperAdmin cannot access personal tenant workspace data (knowledge/agents/calls)
+    admin_tok = create_access_token({"sub": "admin_root", "role": "superadmin"})
+    r_adm = client.get("/api/v1/tenant/knowledge?tenant_id=cloudintellect", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert r_adm.status_code == 403, f"Expected 403 for admin accessing tenant knowledge, got {r_adm.status_code}"
+    print("✅ Cross-tenant workspace & RAG isolation verified.")
+
 
 if __name__ == "__main__":
     test_password_hashing()

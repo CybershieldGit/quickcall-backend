@@ -7,25 +7,27 @@ Handles:
 - Assigned Virtual DIDs management
 - Custom tenant integration README documentation
 """
+import asyncio
+import json
 import re
 import uuid
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Request
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Request, BackgroundTasks
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import text, bindparam
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db.session import sync_engine
+from app.db.session import read_engine, sync_engine
 from app.services.knowledge.pdf_processor import (
     extract_text_from_pdf, chunk_business_knowledge, parse_team_directory_with_llm
 )
 from app.services.knowledge import rag_engine
-from app.core.tenant_service import _TENANT_CONFIG_CACHE, clear_did_cache, clear_agent_cache
+from app.core.tenant_service import clear_tenant_config_cache, clear_did_cache, clear_agent_cache
 from app.core.auth import (
     create_access_token, get_current_tenant_auth, verify_tenant_access, hash_password,
     check_login_password, validate_new_password, resolve_tenant_scope, tenant_alias_ids, tenant_canonical_alias,
@@ -246,8 +248,10 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
     if "@" not in email or len(email) > 255:
         raise HTTPException(status_code=400, detail="A valid email address is required.")
     password = validate_new_password(req.password)
-    plan = req.plan if req.plan in ("starter", "growth", "enterprise") else "starter"
-    telephony_mode = req.telephony_mode if req.telephony_mode in ("master_pool", "byoc") else "master_pool"
+    # Public sign-ups always start on the trial plan; only an admin can move a client to a paid plan
+    # (previously anyone could self-assign "enterprise", i.e. every feature with no limits).
+    plan = "trial"
+    telephony_mode = "master_pool"  # own-carrier (BYOC) is a paid feature the admin enables later
 
     with sync_engine.connect() as conn:
         existing = conn.execute(
@@ -291,8 +295,9 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
 
         conn.execute(
             text("""
-                INSERT INTO tenants (tenant_id, business_name, email, password_hash, api_key, plan, telephony_mode, status)
-                VALUES (:tid, :name, :email, :pwd, :key, :plan, :mode, 'active')
+                INSERT INTO tenants (tenant_id, business_name, email, password_hash, api_key, plan, telephony_mode, status,
+                                     rate_per_min, wallet_balance)
+                VALUES (:tid, :name, :email, :pwd, :key, :plan, :mode, 'active', :rate, 0.0)
             """),
             {
                 "tid": tenant_id,
@@ -301,7 +306,10 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
                 "pwd": hash_password(password),
                 "key": api_key,
                 "plan": plan,
-                "mode": telephony_mode
+                "mode": telephony_mode,
+                # The model's defaults are Python-side only, so a raw INSERT left both NULL: the dashboard showed
+                # ₹500 while every call was refused for a ₹0 balance. Self sign-ups start empty until topped up.
+                "rate": settings.DEFAULT_DIRECT_RETAIL_RATE_PER_MIN,
             }
         )
 
@@ -356,6 +364,60 @@ def register_tenant(req: TenantRegisterRequest, request: Request):
         "business_name": business_name,
         "plan": plan,
         "telephony_mode": telephony_mode
+    }
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+@router.post("/password/forgot")
+def forgot_password(req: ForgotPasswordRequest, request: Request, background: BackgroundTasks):
+    """Emails a password reset link. The answer is the same whether or not the email has an account, and the
+    email is sent in the background so the response time doesn't give it away either."""
+    from app.services.tenant import account_links
+    email = (req.email or "").strip().lower()
+    rate_limit_request(request, "password_forgot", limit=5, window_seconds=900)
+    if "@" in email and len(email) <= 255:
+        enforce_rate_limit(f"password_forgot_email:{email}", limit=3, window_seconds=3600)
+        background.add_task(account_links.send_reset, email)  # runs after the response is sent
+    return {"status": "success", "message": "If that email has a QwickCall account, a reset link is on its way."}
+
+
+@router.get("/password/link")
+def password_link_info(token: str, request: Request):
+    """Who a password link is for, so the page can greet them; 404 once it is used or expired."""
+    from app.services.tenant import account_links
+    rate_limit_request(request, "password_link", limit=30, window_seconds=600)
+    info = account_links.look_up(token)
+    if not info:
+        raise HTTPException(status_code=404, detail="This link has expired or was already used. Ask for a new one.")
+    return {"purpose": info["purpose"], "business_name": info["business_name"], "email": info["email"]}
+
+
+class SetPasswordRequest(BaseModel):
+    token: str
+    password: str
+
+
+@router.post("/password/set")
+def set_password_with_link(req: SetPasswordRequest, request: Request):
+    """Sets the password from a welcome or reset link and signs the client in."""
+    from app.services.tenant import account_links
+    rate_limit_request(request, "password_set", limit=10, window_seconds=600)
+    password = validate_new_password(req.password)
+    tenant_id = account_links.use_link(req.token, hash_password(password))
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="This link has expired or was already used. Ask for a new one.")
+    with sync_engine.connect() as conn:
+        t = conn.execute(text("SELECT tenant_id, business_name, email, plan, telephony_mode, status FROM tenants WHERE tenant_id = :tid"),
+                         {"tid": tenant_id}).fetchone()
+    if t[5] and t[5] != "active":
+        return {"status": "success", "token": None, "message": "Password saved. Your workspace is suspended, so contact support to sign in."}
+    return {
+        "status": "success",
+        "token": create_access_token({"sub": t[0], "tenant_id": t[0], "role": "tenant"}),
+        "tenant": {"tenant_id": t[0], "business_name": t[1], "email": t[2], "plan": t[3], "telephony_mode": t[4], "status": t[5]},
     }
 
 
@@ -437,6 +499,27 @@ tenant_guard = APIRouter(dependencies=[Depends(get_current_tenant_auth)])
 # -----------------------------------------------------------------------------
 # 2. Dual-PDF Ingestion (Slot 1: Overview, Slot 2: Product Catalog) & Website Ingestion
 # -----------------------------------------------------------------------------
+class EnhanceTenantPromptRequest(BaseModel):
+    prompt: str = ""
+    business_name: str = ""
+    agent_name: str = "Aanya"
+    role_title: str = "Customer Advisor"
+    language: str = "en-IN"
+
+
+@tenant_guard.post("/enhance-prompt")
+def tenant_enhance_prompt(req: EnhanceTenantPromptRequest, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
+    """Enhances a draft voice agent prompt for the authenticated tenant."""
+    from app.services.ai.prompt_enhancer import enhance_agent_prompt
+    return enhance_agent_prompt(
+        prompt=req.prompt,
+        business_name=req.business_name,
+        agent_name=req.agent_name,
+        role_title=req.role_title,
+        language=req.language,
+    )
+
+
 @tenant_guard.post("/upload-knowledge-pdf")
 def upload_knowledge_pdf(
     tenant_id: str = Form(...),
@@ -676,7 +759,7 @@ def upload_team_pdf(
             )
         conn.commit()
 
-    _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+    clear_tenant_config_cache(tenant_id)
 
     return {
         "status": "success",
@@ -744,7 +827,7 @@ def update_telephony_settings(req: TelephonySettingsRequest, auth: Dict[str, Any
         conn.commit()
 
     from app.services.tenant.tenant_service import _TENANT_CREDENTIALS_CACHE
-    _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+    clear_tenant_config_cache(tenant_id)
     _TENANT_CREDENTIALS_CACHE.pop(tenant_id, None)
 
     return {
@@ -814,7 +897,7 @@ def update_messaging_settings(req: MessagingSettingsRequest, auth: Dict[str, Any
             conn.execute(
                 text("""
                     INSERT INTO tenant_config (config_id, tenant_id, version, persona, business_rules, escalation_number, is_active)
-                    VALUES (:cid, :tid, 1, 'You are a helpful customer advisor.', :rules, '+919560732274', true)
+                    VALUES (:cid, :tid, 1, 'You are a helpful customer advisor.', :rules, '', true)
                 """),
                 {"cid": cid, "tid": tid, "rules": json.dumps(rules)}
             )
@@ -822,7 +905,7 @@ def update_messaging_settings(req: MessagingSettingsRequest, auth: Dict[str, Any
         # Sender email is branding only; it no longer rewrites the tenant's login email
         conn.commit()
 
-    _TENANT_CONFIG_CACHE.pop(tid, None)
+    clear_tenant_config_cache(tid)
     return {
         "status": "success",
         "message": f"Messaging & brochure settings updated for tenant '{tid}'.",
@@ -949,13 +1032,13 @@ def upload_tenant_brochure(
             conn.execute(
                 text("""
                     INSERT INTO tenant_config (config_id, tenant_id, version, persona, business_rules, escalation_number, is_active)
-                    VALUES (:cid, :tid, 1, 'You are a helpful customer advisor.', :rules, '+919560732274', true)
+                    VALUES (:cid, :tid, 1, 'You are a helpful customer advisor.', :rules, '', true)
                 """),
                 {"cid": cid, "tid": tid, "rules": json.dumps(rules)}
             )
         conn.commit()
 
-    _TENANT_CONFIG_CACHE.pop(tid, None)
+    clear_tenant_config_cache(tid)
     return {
         "status": "success",
         "message": f"Successfully uploaded brochure for tenant '{tid}'.",
@@ -1025,17 +1108,23 @@ def get_tenant_details(tenant_id: str, auth: Dict[str, Any] = Depends(get_curren
     Returns complete profile, configuration, assigned phone numbers,
     and live statistics for a specific tenant workspace.
     """
-    with sync_engine.connect() as conn:
+    with read_engine.connect() as conn:
         tenant = conn.execute(
             text("""
-                SELECT tenant_id, business_name, email, plan, telephony_mode, status, created_at,
-                       COALESCE(rate_per_min, 5.0) as rate_per_min,
-                       COALESCE(wallet_balance, 500.0) as wallet_balance
-                FROM tenants 
-                WHERE tenant_id = :tid
+                SELECT t.tenant_id, t.business_name, t.email, t.plan, t.telephony_mode, t.status, t.created_at,
+                       COALESCE(t.rate_per_min, 5.0) as rate_per_min,
+                       COALESCE(t.wallet_balance, 0.0) as wallet_balance,
+                       (SELECT COUNT(*) FROM knowledge_chunks k WHERE k.tenant_id = t.tenant_id) as k_count,
+                       (SELECT COUNT(*) FROM calls c WHERE c.tenant_id IN :tids) as c_count,
+                       cfg.persona, cfg.escalation_number, cfg.business_rules, cfg.config_id
+                FROM tenants t
+                LEFT JOIN tenant_config cfg ON cfg.config_id = (
+                    SELECT config_id FROM tenant_config WHERE tenant_id = t.tenant_id ORDER BY version DESC LIMIT 1
+                )
+                WHERE t.tenant_id = :tid
                 LIMIT 1
-            """),
-            {"tid": tenant_id.strip()}
+            """).bindparams(bindparam("tids", expanding=True)),
+            {"tid": tenant_id.strip(), "tids": tenant_alias_ids(tenant_id.strip())}
         ).fetchone()
 
         if not tenant:
@@ -1134,23 +1223,8 @@ def get_tenant_details(tenant_id: str, auth: Dict[str, Any] = Depends(get_curren
                 num_item["assigned_agent_name"] = "Admissions Agent"
                 num_item["assigned_agent_role"] = "Admissions"
 
-        # Knowledge chunk count
-        k_count = conn.execute(
-            text("SELECT COUNT(*) FROM knowledge_chunks WHERE tenant_id = :tid"),
-            {"tid": actual_tid}
-        ).scalar() or 0
-
-        # Calls count
-        c_count = conn.execute(
-            _alias_query("SELECT COUNT(*) FROM calls WHERE tenant_id IN :tids"),
-            {"tids": tenant_alias_ids(actual_tid)}
-        ).scalar() or 0
-
-        # Config / persona / escalation
-        cfg = conn.execute(
-            text("SELECT persona, escalation_number, business_rules FROM tenant_config WHERE tenant_id = :tid ORDER BY version DESC LIMIT 1"),
-            {"tid": actual_tid}
-        ).fetchone()
+        k_count, c_count = tenant[9] or 0, tenant[10] or 0
+        cfg = (tenant[11], tenant[12], tenant[13]) if tenant[14] else None
 
         advisor_name = "Customer Advisor"
         persona = f"You are a helpful customer advisor for {tenant[1]}."
@@ -1269,7 +1343,7 @@ def assign_virtual_number(req: AssignNumberRequest, auth: Dict[str, Any] = Depen
         conn.commit()
 
     clear_did_cache(clean_num)
-    _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+    clear_tenant_config_cache(tenant_id)
 
     return {
         "status": "success",
@@ -1309,7 +1383,7 @@ def unassign_virtual_number(req: UnassignNumberRequest, auth: Dict[str, Any] = D
 
     from app.core.tenant_service import clear_did_cache
     clear_did_cache(clean_num)
-    _TENANT_CONFIG_CACHE.pop(tenant_id, None)
+    clear_tenant_config_cache(tenant_id)
 
     return {
         "status": "success",
@@ -1320,6 +1394,56 @@ def unassign_virtual_number(req: UnassignNumberRequest, auth: Dict[str, Any] = D
 # -----------------------------------------------------------------------------
 # 4B. Multi-Agent & DID Routing Management (Department AI Agents)
 # -----------------------------------------------------------------------------
+def _ensure_default_agent(conn, tenant_id: str) -> None:
+    """
+    Tenants onboarded by an older admin flow got only a tenant_config (advisor name) and no agents row: calls worked
+    from the config, but the dashboard showed 0 agents. Create that default agent from the same config, so the
+    dashboard matches what callers already hear, and give it the tenant's unassigned numbers.
+    """
+    status = conn.execute(text("SELECT status FROM tenants WHERE tenant_id = :tid"), {"tid": tenant_id}).scalar()
+    if status != "active":
+        return
+    if conn.execute(text("SELECT 1 FROM agents WHERE tenant_id = :tid AND is_active = true LIMIT 1"), {"tid": tenant_id}).fetchone():
+        return
+    cfg_row = conn.execute(
+        text("SELECT persona, business_rules, escalation_number FROM tenant_config WHERE tenant_id = :tid AND is_active = true "
+             "ORDER BY version DESC LIMIT 1"),
+        {"tid": tenant_id},
+    ).fetchone()
+    if not cfg_row:
+        return
+    from app.services.voice_agent.agent import get_tenant_greeting
+    rules = cfg_row[1] if isinstance(cfg_row[1], dict) else (json.loads(cfg_row[1]) if cfg_row[1] else {})
+    name = str(rules.get("agent_name") or rules.get("advisor_name") or "Customer Advisor").strip()
+    name = name[:1].upper() + name[1:]
+    role = str(rules.get("role_title") or "Customer Advisor").strip()
+    try:
+        greeting = get_tenant_greeting(tenant_id)
+    except Exception:
+        greeting = f"Hello! This is {name}. How can I help you today?"
+    persona = (cfg_row[0] or "").strip() or f"You are '{name}', the {role}. Greet callers warmly and answer their questions accurately."
+    agent_id = f"ag_{uuid.uuid4().hex[:12]}"
+    conn.execute(
+        text("""
+            INSERT INTO agents (agent_id, tenant_id, name, role_title, persona, greeting, escalation_number, voice_id, language, is_default, is_active)
+            VALUES (:aid, :tid, :name, :role, :persona, :greeting, :esc, 'en-IN-NeerjaNeural', 'en-IN', true, true)
+        """),
+        {"aid": agent_id, "tid": tenant_id, "name": name, "role": role, "persona": persona, "greeting": greeting, "esc": cfg_row[2]},
+    )
+    conn.execute(
+        text("UPDATE tenant_phone_numbers SET assigned_agent_id = :aid WHERE tenant_id = :tid AND is_active = true AND assigned_agent_id IS NULL"),
+        {"aid": agent_id, "tid": tenant_id},
+    )
+    conn.commit()
+    try:
+        clear_tenant_config_cache(tenant_id)
+        clear_agent_cache()
+        clear_did_cache()
+    except Exception:
+        pass
+    print(f"[Agents] Created missing default agent {agent_id} ('{name}') for tenant {tenant_id}")
+
+
 @tenant_guard.get("/{tenant_id}/agents")
 def get_tenant_agents(tenant_id: str, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
     if not verify_tenant_access(tenant_id, auth):
@@ -1331,6 +1455,8 @@ def get_tenant_agents(tenant_id: str, auth: Dict[str, Any] = Depends(get_current
             {"tid": tenant_id, "canon": tenant_canonical_alias(tenant_id)}
         ).fetchone()
         actual_tid = t_row[0] if t_row else tenant_id
+        if t_row:
+            _ensure_default_agent(conn, actual_tid)
 
         rows = conn.execute(
             text("""

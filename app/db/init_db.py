@@ -37,6 +37,14 @@ def init_database():
                 ALTER TABLE tenant_phone_numbers ALTER COLUMN sip_password TYPE VARCHAR(256);
                 ALTER TABLE phone_number_pool ALTER COLUMN sip_password TYPE VARCHAR(256);
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS agent_id VARCHAR(64);
+                -- Our own provider cost per call (internal, never shown to clients); read by scripts/cost_report.py
+                CREATE TABLE IF NOT EXISTS call_costs (
+                    call_id VARCHAR(128) PRIMARY KEY,
+                    tenant_id VARCHAR(128),
+                    duration_seconds FLOAT, tts_cost FLOAT, stt_cost FLOAT, groq_cost FLOAT, total_cost FLOAT,
+                    tts_billed_chars INTEGER, stt_seconds FLOAT, llm_tokens INTEGER, voice_engine VARCHAR(32),
+                    created_at TIMESTAMP
+                );
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS summary TEXT;
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS primary_concern VARCHAR(255);
                 ALTER TABLE calls ADD COLUMN IF NOT EXISTS caller_sentiment VARCHAR(64);
@@ -47,6 +55,11 @@ def init_database():
                 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS rate_per_min FLOAT DEFAULT 5.0;
                 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS wallet_balance FLOAT DEFAULT 500.0;
                 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255);
+                -- Model defaults are Python-side only; raw-SQL inserts left these NULL (shown as ₹500, billed as ₹0)
+                ALTER TABLE tenants ALTER COLUMN wallet_balance SET DEFAULT 0;
+                ALTER TABLE tenants ALTER COLUMN rate_per_min SET DEFAULT 5.0;
+                UPDATE tenants SET wallet_balance = 0 WHERE wallet_balance IS NULL;
+                UPDATE tenants SET rate_per_min = 5.0 WHERE rate_per_min IS NULL;
             """))
             conn.commit()
         print("✅ Schema migrations applied for agents, calls, and tenants tables.")
@@ -125,6 +138,15 @@ def init_database():
                     """),
                     {"num": num, "vendor": vendor, "ext": ext}
                 )
+            # The platform's own line (default outbound caller ID) must never be claimable by a client
+            platform_dids = {"+917935486072", "08239"}
+            if settings.RPDIGITAL_DID_NUMBER:
+                platform_dids.add(settings.RPDIGITAL_DID_NUMBER.strip())
+            for num in platform_dids:
+                conn.execute(
+                    text("UPDATE phone_number_pool SET status = 'reserved' WHERE number = :num AND status = 'available'"),
+                    {"num": num}
+                )
             conn.commit()
         # Seed Default Agents for iDigital Studies (Admissions Counselor + Placement Counselor)
         with sync_engine.connect() as conn:
@@ -150,7 +172,7 @@ def init_database():
                         t_id,
                         "Rohan",
                         "Placement & Career Counselor",
-                        "You are Rohan, dedicated Placement and Career Counselor at iDigital Studies. Your goal is to advise students on job opportunities, our 50+ hiring partner companies (like TCS, Wipro, Infosys), 90% placement success rate, internship projects, resume reviews, and placement assistance process. If the caller asks for admissions, direct them to our admissions team.",
+                        "You are Rohan, dedicated Placement and Career Counselor at iDigital Studies. Your goal is to advise students on job opportunities, our 50+ hiring partner companies (like TCS, Wipro, Infosys), 95% placement success rate, internship projects, resume reviews, and placement assistance process. If the caller asks for admissions, direct them to our admissions team.",
                         "Hello, I am Rohan, Placement Counselor at iDigital Studies. How can I assist you with internship and job placement queries today?",
                         "+919560732274",
                         False

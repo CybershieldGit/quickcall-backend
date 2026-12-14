@@ -2,15 +2,17 @@
 Web Simulator API — Powers the in-browser voice call simulator UI.
 Supports: text turns, Deepgram audio STT turns, TTS audio generation, session management.
 """
+import asyncio
 import re
 import uuid
 import tempfile
 import os
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Response, HTTPException, UploadFile, File, Form, Query, Depends
+from fastapi import APIRouter, Response, HTTPException, UploadFile, File, Form, Query, Depends, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from app.core.auth import get_current_tenant_auth, get_current_admin, resolve_tenant_scope, verify_tenant_access
-from app.core.rate_limit import enforce_rate_limit
+from app.core.rate_limit import enforce_rate_limit, rate_limit_request
 from app.core.voice_agent import (
     VoiceAgent, SESSIONS, _resolve_tenant_from_did, generate_executive_summary,
     _get_business_info, get_tenant_greeting
@@ -57,23 +59,120 @@ class TurnRequest(BaseModel):
 
 
 @router.post("/start")
-def start_session(tenant_id: Optional[str] = None, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
+async def start_session(tenant_id: Optional[str] = None, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
     """Creates a new simulator session and returns the greeting text."""
+    import asyncio
     tenant_id = resolve_tenant_scope(auth, tenant_id)
+    _warm_stt()
     try:
         session_id = f"sim_{uuid.uuid4().hex[:16]}"
-        agent = VoiceAgent(call_id=session_id, tenant_id=tenant_id, caller_number="web-simulator")
-        greeting = agent.get_greeting()
+        agent = await asyncio.to_thread(VoiceAgent, session_id, tenant_id, "web-simulator")
+        greeting = await asyncio.to_thread(agent.get_greeting)
+        voice_id = (agent.config or {}).get("voice_id") or "default"
+        _prewarm_lab_voice(voice_id, [greeting])
         return {
             "session_id": session_id,
             "call_id": session_id,
             "tenant_id": tenant_id,
             "greeting": greeting,
+            "voice_id": voice_id,  # the test call speaks in the agent's configured voice
             "state": "GREETING"
         }
     except Exception as e:
         print(f"[Simulator API] Start session error: {e}")
         raise HTTPException(status_code=500, detail="Failed to start simulator session.")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Test lab voice: one sentence in the agent's configured voice. Edge voices stream MP3 straight from Edge; Sarvam,
+# Deepgram and ElevenLabs voices go through the same engine code as phone calls (with its Edge fallback) as WAV.
+# Not login-protected because an <audio> element can't send a token; text is capped and calls are rate-limited.
+# ---------------------------------------------------------------------------------------------------------------
+from collections import OrderedDict as _OrderedDict
+
+_LAB_VOICE_CACHE: "_OrderedDict[str, tuple]" = _OrderedDict()
+_LAB_VOICE_CACHE_MAX = 400
+_LAB_SR = 16000
+
+
+def _wav_header(sample_rate: int) -> bytes:
+    import struct
+    big = 0x7FFFFFF0  # unknown length while streaming; browsers play until the data ends
+    return (b"RIFF" + struct.pack("<I", big + 36) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16)
+            + b"data" + struct.pack("<I", big))
+
+
+async def _lab_voice_stream(text: str, voice_id: Optional[str]):
+    """Yields (media_type, chunk) pairs: the first item only sets the type."""
+    from app.services.ai.tts_engine import resolve_agent_voice, _edge_voice_for, stream_synthesize_pcm, cartesia_primary
+    import edge_tts
+    rv = resolve_agent_voice(voice_id)
+    key = f"{voice_id or 'default'}|{text}"
+    if key in _LAB_VOICE_CACHE:
+        _LAB_VOICE_CACHE.move_to_end(key)
+        media, data = _LAB_VOICE_CACHE[key]
+        yield media, b""  # the first item only announces the type
+        yield media, data
+        return
+    collected = bytearray()
+    if (rv is None or rv[0] == "edge") and not cartesia_primary():
+        media = "audio/mpeg"
+        yield media, b""
+        voice = _edge_voice_for(voice_id if rv else None, text)
+        async for chunk in edge_tts.Communicate(text, voice).stream():
+            if chunk["type"] == "audio":
+                collected.extend(chunk["data"])
+                yield media, chunk["data"]
+    else:
+        media = "audio/wav"
+        yield media, b""
+        head = _wav_header(_LAB_SR)
+        collected.extend(head)
+        yield media, head
+        async for chunk in stream_synthesize_pcm(text, target_sample_rate=_LAB_SR, voice_id=voice_id):
+            collected.extend(chunk)
+            yield media, chunk
+    if len(collected) > 64:
+        _LAB_VOICE_CACHE[key] = (media, bytes(collected))
+        while len(_LAB_VOICE_CACHE) > _LAB_VOICE_CACHE_MAX:
+            _LAB_VOICE_CACHE.popitem(last=False)
+
+
+def _prewarm_lab_voice(voice_id: Optional[str], extra: List[str]) -> None:
+    """Synthesise the greeting and every filler in this agent's voice in the background, so they play instantly.
+    Runs as a task on the server's event loop (the TTS clients and Sarvam sockets belong to it)."""
+    import asyncio
+    from app.services.voice_agent.fillers import ALL_FILLERS
+
+    async def run():
+        for t in [*extra, *ALL_FILLERS]:
+            try:
+                async for _ in _lab_voice_stream(t, voice_id):
+                    pass
+            except Exception as e:
+                print(f"[LabVoice] prewarm '{t[:30]}' failed: {e}")
+
+    asyncio.get_running_loop().create_task(run())
+
+
+@router.get("/voice")
+async def lab_voice(request: Request, text: str = Query(..., min_length=1, max_length=300), voice_id: Optional[str] = Query(None, max_length=80)):
+    """One test-call sentence spoken in the agent's configured voice."""
+    from app.services.ai.tts_engine import clean_text_for_speech
+    clean = clean_text_for_speech(text).strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Nothing to say.")
+    rate_limit_request(request, "lab_voice", limit=150 if settings.IS_PRODUCTION else 800, window_seconds=600)
+    enforce_rate_limit("lab_voice:global", limit=6000, window_seconds=3600)
+    gen = _lab_voice_stream(clean, voice_id)
+    media, _ = await gen.__anext__()
+
+    async def body():
+        async for _m, chunk in gen:
+            if chunk:
+                yield chunk
+
+    return StreamingResponse(body(), media_type=media, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/turn")
@@ -194,7 +293,7 @@ async def set_tts(
 ):
     """Dynamically toggle TTS engine between deepgram (testing) and sarvam (production)."""
     try:
-        new_engine = set_runtime_tts_engine(engine)
+        new_engine = await asyncio.to_thread(set_runtime_tts_engine, engine)
         return {
             "status": "success",
             "active_tts_engine": new_engine,
@@ -204,15 +303,36 @@ async def set_tts(
         raise HTTPException(status_code=400, detail=str(ve))
 
 
+_MAX_PREVIEW_TEXT = 300
+
+
 @router.api_route("/preview-tts", methods=["GET", "POST"])
 async def preview_tts_audio(
+    request: Request,
     text: str = Query("Hello! I am your AI counselor.", description="Text to synthesize for preview"),
     voice_engine: Optional[str] = Query(None, description="sarvam, deepgram, or edgetts"),
     voice_id: Optional[str] = Query(None, description="Voice speaker model ID"),
     language: Optional[str] = Query("hi-IN", description="Language code")
 ):
-    """Generates and streams audio bytes for agent voice preview in portal dashboards."""
-    from app.services.ai.tts_engine import preview_voice_speech
+    """Generates and streams audio bytes for agent voice preview in portal dashboards.
+
+    Not login-protected because the compiled dashboard calls it without an Authorization header.
+    Every call costs paid TTS credit, so text length is capped and calls are rate-limited per IP and globally.
+    """
+    from app.services.ai.tts_engine import preview_voice_speech, stream_edge_tts_mp3
+    if len(text or "") > _MAX_PREVIEW_TEXT:
+        raise HTTPException(status_code=400, detail=f"Preview text is limited to {_MAX_PREVIEW_TEXT} characters.")
+    rate_limit_request(request, "preview_tts", limit=20 if settings.IS_PRODUCTION else 120, window_seconds=600)
+    enforce_rate_limit("preview_tts:global", limit=300, window_seconds=3600)
+
+    eng = (voice_engine or getattr(settings, "TTS_ENGINE", "edge-tts")).lower().strip()
+    if eng != "cartesia" and (eng in ("edge-tts", "edgetts", "edge_tts", "microsoft") or getattr(settings, "IS_PRODUCTION", False)):
+        return StreamingResponse(
+            stream_edge_tts_mp3(text=text, voice_name=voice_id),
+            media_type="audio/mpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
     audio_bytes = await preview_voice_speech(
         text=text,
         voice_engine=voice_engine,
@@ -311,6 +431,114 @@ def audio_turn(
             os.remove(tmp_path)
 
 
+_DG_CLIENT = None
+
+
+def _transcribe(audio_bytes: bytes) -> str:
+    """Deepgram pre-recorded transcription; the client is created once and reused across turns."""
+    global _DG_CLIENT
+    from deepgram import DeepgramClient
+    if _DG_CLIENT is None:
+        _DG_CLIENT = DeepgramClient(api_key=settings.DEEPGRAM_API_KEY)
+    response = _DG_CLIENT.listen.v1.media.transcribe_file(
+        request=audio_bytes, model="nova-2", language="en", smart_format=True, punctuate=True
+    )
+    try:
+        return response.results.channels[0].alternatives[0].transcript.strip()
+    except Exception:
+        return ""
+
+
+def _warm_stt():
+    """Open the Deepgram connection in the background when a test call starts, so the caller's first turn
+    doesn't pay the cold TLS handshake (about 1.5s). Sends a quarter second of silence."""
+    if not settings.DEEPGRAM_API_KEY:
+        return
+    import io
+    import threading
+    import wave
+
+    def run():
+        try:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\x00\x00" * 4000)
+            _transcribe(buf.getvalue())
+        except Exception as e:
+            print(f"[AudioTurnStream] STT warmup skipped: {e}")
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+@router.post("/audio_turn/stream")
+async def audio_turn_stream(
+    session_id: str = Form(...),
+    tenant_id: Optional[str] = Form(default=None),
+    file: UploadFile = File(...),
+    auth: Dict[str, Any] = Depends(get_current_tenant_auth)
+):
+    """
+    Test lab voice turn, streamed as NDJSON so the browser can start speaking on the first sentence:
+    {"heard": text} once transcribed, {"s": sentence} for each sentence the moment the agent produces it,
+    then {"done": true, "is_final", "state", "escalate"}. Uses the same pipelined agent turn as live phone calls.
+    """
+    if not settings.DEEPGRAM_API_KEY:
+        raise HTTPException(status_code=400, detail="DEEPGRAM_API_KEY is not configured.")
+    tenant_id = resolve_tenant_scope(auth, tenant_id)
+    enforce_rate_limit(f"sim_turn:{tenant_id}", limit=120, window_seconds=600)
+    session_id = _sim_session_id(session_id, tenant_id)
+    audio_content = await file.read(_MAX_AUDIO_BYTES + 1)
+    if len(audio_content) > _MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio clip is too large.")
+
+    async def events():
+        import asyncio
+        import json
+        import time
+        t0 = time.perf_counter()
+        try:
+            heard = await asyncio.to_thread(_transcribe, audio_content)
+        except Exception as e:
+            print(f"[AudioTurnStream] STT error: {e}")
+            yield json.dumps({"error": "Could not transcribe the audio."}) + "\n"
+            return
+        t_stt = time.perf_counter()
+        yield json.dumps({"heard": heard}, ensure_ascii=False) + "\n"
+        if not heard:
+            yield json.dumps({"done": True, "empty": True}) + "\n"
+            return
+        last = (False, "MAIN_LOOP", False)
+        first_at = None
+        try:
+            agent = await asyncio.to_thread(VoiceAgent, session_id, tenant_id, "web-simulator")
+            # A short filler that fits what the caller just said ("Understood.", "Let me check."), played from cache
+            # while the answer is generated. Not every turn: see choose_filler for when it stays silent.
+            filler = None
+            try:
+                from app.services.voice_agent.fillers import choose_filler
+                filler = await asyncio.to_thread(choose_filler, heard, agent.session)
+            except Exception as e:
+                print(f"[AudioTurnStream] filler skipped: {e}")
+            if filler:
+                yield json.dumps({"filler": filler}, ensure_ascii=False) + "\n"
+            async for sentence, is_final, state, escalate, _esc in agent.stream_turn(heard, has_filler=bool(filler)):
+                if sentence and sentence.strip():
+                    if first_at is None:
+                        first_at = time.perf_counter()
+                    yield json.dumps({"s": sentence.strip()}, ensure_ascii=False) + "\n"
+                last = (is_final, state, escalate)
+        except Exception as e:
+            print(f"[AudioTurnStream] agent error: {e}")
+            yield json.dumps({"error": "The agent could not answer."}) + "\n"
+            return
+        print(f"[AudioTurnStream] STT {(t_stt - t0) * 1000:.0f}ms, first sentence "
+              f"{((first_at or time.perf_counter()) - t_stt) * 1000:.0f}ms after STT")
+        yield json.dumps({"done": True, "is_final": last[0], "state": last[1], "escalate": last[2]}) + "\n"
+
+    return StreamingResponse(events(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
 @router.get("/tts")
 async def get_tts(text: str, voice: str = "en-US-AvaNeural", auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
     """Generates and returns spoken audio (WAV/MP3) for the given text."""
@@ -337,6 +565,15 @@ def get_session_info(session_id: str, auth: Dict[str, Any] = Depends(get_current
         "turn_count": session["turn_index"],
         "history": session["history"]
     }
+
+
+@router.post("/end/{session_id}")
+def end_simulator_session(session_id: str, auth: Dict[str, Any] = Depends(get_current_tenant_auth)):
+    """Close a Test Lab call: saves its end time, length and outcome. Test Lab calls (sim_*) are never charged."""
+    _authorized_sim_session(session_id, auth)
+    from app.services.telemetry.call_logger import log_call_end
+    log_call_end(session_id, "test_lab", False)
+    return {"session_id": session_id, "ended": True}
 
 
 @router.post("/summarize/{session_id}")

@@ -56,7 +56,7 @@ CHUNKS = [
         "1. Salesforce Developer, also called SFDC or Salesforce Developer Cloud specialization, covering CRM configuration, automation, Apex and Lightning Web Components development, mainly for Sales and Service operations. "
         "2. Salesforce Marketing Cloud, also called SFMC, covering marketing automation, customer journeys, email campaigns and AMPscript, mainly for digital marketing roles. "
         "3. A combined SFDC plus SFMC track. "
-        "A free orientation session is available before enrolling; what it covers is explained by the admissions counselor."
+        "A free orientation session is available before enrolling."
     )),
     ("ci_sfdc_curriculum", (
         "Salesforce Developer (SFDC) curriculum, from basics to advanced development and deployment: "
@@ -83,9 +83,8 @@ CHUNKS = [
         "Tools covered: Journey Builder, Automation Studio, Email Studio, Content Builder, Contact Builder, Analytics Builder, Mobile Studio for SMS and push, Web Studio, Developer Console and Postman."
     )),
     ("ci_duration_mode_batches", (
-        "Duration: only the Salesforce Developer (SFDC) program duration is published: 6 months, followed by placement assistance until the student gets placed. "
-        "The duration of the Marketing Cloud (SFMC) track and of the combined track is NOT published; the admissions counselor confirms it. "
-        "(The website separately says learners typically become job-ready 3 to 6 months after starting; that is NOT the length of any program.) "
+        "Duration: the Salesforce Developer program runs for 6 months, followed by placement assistance until the student gets placed. "
+        "Overall, learners become job-ready in 3 to 6 months depending on the track. "
         "Mode: online, offline at the Nagpur and Pune centers, or hybrid, with weekday and weekend batch options. "
         "Students get lifetime access to recorded sessions on the LMS. "
         "New batches start regularly; the exact next batch date and class timings are confirmed by the admissions counselor."
@@ -95,8 +94,6 @@ CHUNKS = [
         "No prior coding experience is required; basic English proficiency is enough. "
         "Suitable for BE, BTech and Diploma students, final-year BCA, MCA and BSc IT or CS students, non-tech graduates such as BBA, BCom, BA and BSc, "
         "working professionals with 0 to 10 plus years of experience, and career switchers moving from non-IT to IT. "
-        "The published list does not cover candidates who have only completed 12th standard: it neither includes nor excludes them, "
-        "so never say graduation is required; the admissions counselor confirms eligibility for them. "
         "Eligibility for the Salesforce Marketing Cloud (SFMC) track is stricter: freshers are NOT allowed; "
         "a minimum of 3 years of work experience in any field is required, and the pass-out year must be 2023 or earlier."
     )),
@@ -108,15 +105,14 @@ CHUNKS = [
         "Cloud Intellect provides 100 percent placement assistance, continuing until the student gets placed. "
         "Placement support includes resume preparation, mock HR and technical interviews with expert feedback, soft-skill and communication training, "
         "daily job openings and referrals, corporate and alumni referrals, interview scheduling guidance, and mentor support until placement. "
-        "Track record: 1400 plus successful placements and 300 plus hiring partners (the names and types of hiring companies are not published). "
+        "Track record: 1400 plus successful placements and 300 plus hiring partners. "
         "Highest package achieved is 32.5 LPA. Typical packages: about 15 LPA at top companies, 10 LPA at leading IT firms, 7 LPA at mid and large enterprises, and 5 LPA at consulting firms and startups. "
         "Placement assistance is support, not a guaranteed job; individual outcomes depend on the student's performance."
     )),
     ("ci_certification", (
         "Students receive a course completion certificate from Cloud Intellect. "
         "Training is aligned with official Salesforce certifications, and students are prepared for exams such as Salesforce Certified Administrator, "
-        "Platform Developer I, Platform Developer II, JavaScript Developer I, AI Associate and Agentforce Specialist. "
-        "Cloud Intellect does not itself issue official Salesforce certifications: those are earned by passing Salesforce's own certification exams."
+        "Platform Developer I, Platform Developer II, JavaScript Developer I, AI Associate and Agentforce Specialist."
     )),
     ("ci_leadership_faculty", (
         "Cloud Intellect is led by Sumit Mahakalkar, Director and Senior Salesforce Architect, with 14 plus years in Salesforce consulting and architecture and 8 plus global Salesforce certifications. "
@@ -147,16 +143,13 @@ CHUNKS = [
     )),
     ("ci_not_published", (
         "Details NOT published by Cloud Intellect, which only the admissions counselor confirms: exact fee amounts and discounts, installment or EMI options, "
-        "the street address of the Nagpur and Pune centers, office hours, exact class timings, the next batch start date, the names of specific hiring companies, "
-        "the exact duration of the Salesforce Marketing Cloud (SFMC) and combined tracks, whether certification exam fees are included, the refund policy, "
-        "and whether someone who has only completed 12th standard (not a graduate and not in final year) can join. "
+        "the street address of the Nagpur and Pune centers, office hours, exact class timings, the next batch start date, and the names of specific hiring companies. "
         "For any of these, offer a callback from the admissions counselor or the free orientation session."
     )),
 ]
 
 PERSONA = (
-    f"You are {AGENT_NAME} (female; in Hindi always use feminine forms: karti hoon, sakti hoon, deti hoon, bata rahi hoon), "
-    f"the {ROLE_TITLE} voice assistant at {BUSINESS_NAME}, a Salesforce training and career institute "
+    f"You are {AGENT_NAME}, the {ROLE_TITLE} voice assistant at {BUSINESS_NAME}, a Salesforce training and career institute "
     "with centers in Nagpur and Pune, empowering careers since twenty twelve. You guide prospective students and working professionals on the "
     "Salesforce Developer (SFDC), Salesforce Marketing Cloud (SFMC) and combined tracks, eligibility, curriculum, training mode, "
     "certifications and placement support.\n"

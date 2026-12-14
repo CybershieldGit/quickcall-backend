@@ -12,6 +12,7 @@ import json
 import time
 import traceback
 import httpx
+from app.services.ai.stt_engine import prewarm_active_stt
 from collections import deque
 from typing import Optional, Dict, Any, List, Tuple
 from urllib.parse import parse_qs
@@ -122,7 +123,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
     call_id: str = url_call_id or f"sip_{asyncio.get_event_loop().time()}"
     caller_phone: str = url_caller
     called_phone: str = url_called
-    tid, aid = resolve_did_route(called_phone) if called_phone else resolve_did_route(caller_phone)
+    # DID lookup hits the DB (unknown numbers aren't cached): off the event loop so other live calls keep their audio
+    tid, aid = await asyncio.to_thread(resolve_did_route, called_phone or caller_phone)
     tenant_id: str = url_tenant or tid
     agent_id: Optional[str] = aid
     agent: Optional[VoiceAgent] = None
@@ -184,7 +186,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
         clean_text = clean_text_for_speech(text)
         active_lang = agent.session.get("language") if agent and hasattr(agent, "session") else None
-        cached = is_tts_cached(clean_text, target_sample_rate=8000, language_code=active_lang)
+        cached = is_tts_cached(clean_text, target_sample_rate=8000, language_code=active_lang,
+                               voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
         if call_id in SESSIONS:
             sess_data = SESSIONS[call_id]
             sess_data["tts_characters"] = sess_data.get("tts_characters", 0) + len(clean_text)
@@ -197,7 +200,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
         pacing_t0 = None
         chunk_idx = 0
         try:
-            async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang):
+            async for chunk in stream_synthesize_pcm(clean_text, target_sample_rate=8000, language_code=active_lang,
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id")):
                 if current_gen != playback_generation:
                     break
                 chunk_idx += 1
@@ -267,7 +271,9 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
         filler_info = None
         if should_use_filler(caller_text, getattr(agent, "session", None)):
-            filler_info = get_conversational_filler(caller_text, getattr(agent, "session", None))
+            # Intent matching runs an embedding model (CPU): off the event loop so other calls' audio isn't stalled
+            filler_info = await asyncio.to_thread(get_conversational_filler, caller_text, getattr(agent, "session", None),
+                                                  voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
 
         has_filler = bool(filler_info)
         filler_word = filler_info[0] if filler_info else None
@@ -314,7 +320,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 if not clean_s:
                     return
                 active_lang = agent.session.get("language") if agent and hasattr(agent, "session") else None
-                cached = is_tts_cached(clean_s, target_sample_rate=8000, language_code=active_lang)
+                cached = is_tts_cached(clean_s, target_sample_rate=8000, language_code=active_lang,
+                               voice_id=(getattr(agent, "config", None) or {}).get("voice_id"))
                 if call_id in SESSIONS:
                     sess_data = SESSIONS[call_id]
                     sess_data["tts_characters"] = sess_data.get("tts_characters", 0) + len(clean_s)
@@ -324,7 +331,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                         sess_data["tts_billable_characters"] = sess_data.get("tts_billable_characters", 0) + len(clean_s)
                     SESSIONS[call_id] = sess_data
                 print(f"[SIPStream] Synthesizing sentence ({len(clean_s)} chars, cached={cached}, lang={active_lang}): '{clean_s[:50]}...'")
-                async for chunk in stream_synthesize_pcm(clean_s, target_sample_rate=8000, language_code=active_lang):
+                async for chunk in stream_synthesize_pcm(clean_s, target_sample_rate=8000, language_code=active_lang,
+                                                   voice_id=(getattr(agent, "config", None) or {}).get("voice_id")):
                     if current_gen != playback_generation:
                         break
                     if my_started is not None and not my_started.is_set():
@@ -522,9 +530,30 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
 
     async def _stt_for_turn(audio: bytes, dictating: bool):
         lang_hint = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+        from app.services.telemetry.call_cost import meter_stt
+        meter_stt(SESSIONS.get(call_id), len(audio))
         return await transcribe_audio_pcm(audio, sample_rate=8000, language_hint=lang_hint, is_dictating=dictating)
 
-    speculative = SpeculativeTranscriber(_stt_for_turn)
+    live_stt = {"call": None}  # this call's live STT connection, reused turn to turn
+
+    def _live_for_turn():
+        from app.services.ai.stt_streaming import DeepgramLiveCall, streaming_enabled
+        if not streaming_enabled():
+            return None
+        lang_hint = agent.session.get("language", "en-IN") if agent and getattr(agent, "session", None) else "en-IN"
+        cur = live_stt["call"]
+        if cur is None or not cur.usable or not cur.matches(lang_hint):
+            if cur is not None:
+                cur.close()
+            cur = live_stt["call"] = DeepgramLiveCall(lang_hint, sample_rate=8000)
+        return cur
+
+    def _close_live_stt():
+        if live_stt["call"] is not None:
+            live_stt["call"].close()
+            live_stt["call"] = None
+
+    speculative = SpeculativeTranscriber(_stt_for_turn, live_factory=_live_for_turn)
 
     def _apply_caller_language(user_text: str, detected_lang: str):
         if not (agent and getattr(agent, "session", None)):
@@ -561,6 +590,11 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
             esc_num, _ = get_tenant_escalation_target(tenant_id)
             from app.services.tenant.entitlements import feature_enabled
             action = unclear_policy.on_unclear(audio_ms, can_escalate=bool(esc_num) and feature_enabled(tenant_id, "human_transfer"))
+            if action != "ignore" and agent and getattr(agent, "session", None) is not None:
+                streak = int(agent.session.get("unclear_streak", 0)) + 1
+                agent.session["unclear_streak"] = streak
+                if action == "reprompt" and streak >= 2:
+                    action = "reprompt_again"  # the previous turn was already unclear: noisy-place message
             print(f"[SIPStream] Unclear caller audio ({audio_ms}ms, stt {stt_ms:.0f}ms) -> {action}")
             is_processing = False
             from app.core.tts_engine import get_inaudible_prompt_message, get_still_unclear_message, get_graceful_transfer_message
@@ -595,6 +629,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
             except (json.JSONDecodeError, TypeError) as jde:
                 print(f"[SIPStream] Skipping malformed non-JSON frame: {jde}")
                 continue
+            if not isinstance(data, dict):  # e.g. "null" or a bare list: skip it instead of dropping the call
+                continue
             event = data.get("event")
 
             # 1. START EVENT (Call Connected)
@@ -603,9 +639,9 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 called_phone = data.get("called") or called_phone
                 call_id = data.get("call_id") or call_id
                 
-                tid, aid = resolve_did_route(called_phone) if called_phone else ("", None)
+                tid, aid = await asyncio.to_thread(resolve_did_route, called_phone) if called_phone else ("", None)
                 if not tid and caller_phone:
-                    tid, aid = resolve_did_route(caller_phone)
+                    tid, aid = await asyncio.to_thread(resolve_did_route, caller_phone)
                 
                 if not tid and call_id:
                     def _lookup_call_route(cid: str):
@@ -619,7 +655,11 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                     except Exception:
                         pass
 
-                tenant_id = data.get("tenant_id") or tenant_id or tid or "cloudintellect"
+                # Unknown DID: resolve_did_route already fell back to DEFAULT_TENANT_ID; if that's unset the call is
+                # refused by the wallet check below instead of being billed to an arbitrary (pilot) tenant.
+                tenant_id = data.get("tenant_id") or tenant_id or tid or settings.DEFAULT_TENANT_ID
+                if not tenant_id:
+                    print(f"[SIPStream] ⚠️ No tenant owns dialed number {called_phone!r} and DEFAULT_TENANT_ID is unset; refusing call {call_id}")
                 agent_id = data.get("agent_id") or agent_id or aid
                 call_connect_time = asyncio.get_event_loop().time()
 
@@ -657,6 +697,7 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 from app.core import rag_engine
                 await asyncio.to_thread(rag_engine.get_tenant_knowledge_text, tenant_id)
                 greeting = agent.get_greeting()
+                speculative.prepare_live()  # streaming STT connects while the greeting plays
                 playback_task = asyncio.create_task(speak_text(greeting))
 
             # 2. TRANSFER FAILED EVENT (Asterisk trunk could not bridge to senior counselor)
@@ -681,6 +722,7 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                     agent.session["state"] = "MAIN_LOOP"
                     agent.session["escalation_attempted"] = False
                     agent.session["transfer_requested"] = False
+                    agent.session["lead_pending"] = False  # the callback lead is recorded right below
 
                 # Auto-record priority callback lead in Leads CRM
                 try:
@@ -726,6 +768,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                         speculative.invalidate()
                         # ~200 ms before the trigger so the first syllable isn't clipped
                         detector.start_from_frames(_tail_frames(recent_audio_frames, 200))
+                        asyncio.create_task(prewarm_active_stt())
+                        speculative.start_live(bytes(detector.buffer))
                         recent_audio_frames.clear()
                     continue
 
@@ -740,6 +784,8 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                         await clear_playback()
                         speculative.invalidate()
                         detector.start_from_frames(_tail_frames(recent_audio_frames, 200), prefix_audio=prefix)
+                        asyncio.create_task(prewarm_active_stt())
+                        speculative.start_live(bytes(detector.buffer))
                         pending_turn_audio = b""
                         recent_audio_frames.clear()
                     continue
@@ -750,15 +796,26 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
                 recent_audio_frames.append(raw_bytes)
                 sess_check = SESSIONS.get(call_id, {}) or {}
                 b_ctx = sess_check.get("brochure_context", {}) or {}
-                is_dictating = bool(b_ctx.get("active") and b_ctx.get("step") in ("ask_email", "ask_whatsapp_number"))
+                is_dictating = bool(b_ctx.get("active") and b_ctx.get("step") in ("ask_email", "ask_whatsapp_number")) or (
+                    sess_check.get("state") == "LEAD_CAPTURE" and sess_check.get("lead_step") == "phone")
 
+                had_live = speculative.live is not None
                 ev = detector.feed(raw_bytes, energy, dictating=is_dictating)
-                if ev is None or ev.kind == "speech_start":
+                if had_live:
+                    speculative.feed_live(raw_bytes)  # streaming STT hears the turn as it is spoken
+                if ev is not None and ev.kind == "speech_start":
+                    asyncio.create_task(prewarm_active_stt())  # connection ready by the time they finish
+                    speculative.start_live(bytes(detector.buffer))
+                    continue
+                if ev is None:
                     continue
                 if ev.kind == "speculate":
                     speculative.speculate(ev.audio, is_dictating)
-                elif ev.kind in ("resumed", "discard"):
+                elif ev.kind == "resumed":
                     speculative.invalidate()
+                elif ev.kind == "discard":
+                    speculative.invalidate()
+                    speculative.end_live()
                 elif ev.kind == "end":
                     if turn_task and not turn_task.done():
                         turn_task.cancel()
@@ -779,6 +836,7 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
         print(f"[SIPStream] WebSocket error: {e}")
         traceback.print_exc()
     finally:
+        _close_live_stt()
         try:
             if playback_task and not playback_task.done():
                 playback_task.cancel()
@@ -795,7 +853,10 @@ async def sip_webrtc_stream_handler(websocket: WebSocket):
         if call_id in SESSIONS:
             sess = SESSIONS[call_id]
             is_tr = sess.get("transfer_requested", False) or sess.get("state") == "TRANSFERRED"
-            outcome = "transferred" if is_tr else ("completed" if sess.get("state") == "COMPLETED" else "ended")
+            if agent and not is_tr:
+                agent.save_pending_lead()  # caller hung up halfway through giving callback details
+            outcome = "transferred" if is_tr else "escalation_failed_lead_captured" if sess.get("lead_saved") else (
+                "completed" if sess.get("state") == "COMPLETED" else "ended")
             try:
                 _log_call_end(call_id, outcome, is_tr)
             except Exception as le:

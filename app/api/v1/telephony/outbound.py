@@ -10,7 +10,7 @@ from typing import Optional, List, Dict, Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
-from app.db.session import get_db
+from app.db.session import READ_ONLY_OPTIONS, get_db
 from app.core.auth import get_current_tenant_auth, verify_tenant_access, resolve_tenant_scope, tenant_alias_ids
 from app.core.rate_limit import enforce_rate_limit
 from app.services.tenant.tenant_service import get_tenant_did
@@ -113,6 +113,8 @@ def trigger_exotel_outbound_call(target_number: str, tenant_id: str = "cloudinte
 import re
 
 _DIALABLE_RE = re.compile(r"^\+?[0-9]{10,15}$")
+_NON_CALL_SESSION_PREFIXES = ("sim_", "chat_", "wa_")
+_PHONE_KEY_RE = re.compile(r"^\+?[0-9]{6,15}$")
 
 @router.post("/outbound")
 @router.post("/make-call")
@@ -133,12 +135,12 @@ async def make_outbound_call(
     enforce_rate_limit(f"outbound_call:{tenant_id}", limit=30, window_seconds=3600)
     if not auth.get("is_admin"):
         from app.services.tenant import entitlements as ent
-        ent.require_feature(tenant_id, "outbound_calls")
+        await asyncio.to_thread(ent.require_feature, tenant_id, "outbound_calls")
         ent.require_capacity(tenant_id, "max_outbound_calls_per_day", await asyncio.to_thread(ent.count, tenant_id, "max_outbound_calls_per_day"))
 
     # Pre-call financial check: Ensure tenant has minimum credit balance
     from app.services.tenant.tenant_service import check_tenant_wallet_balance
-    bal_ok, curr_bal, bal_msg = check_tenant_wallet_balance(tenant_id, min_required=15.0)
+    bal_ok, curr_bal, bal_msg = await asyncio.to_thread(check_tenant_wallet_balance, tenant_id, 15.0)
     if not bal_ok:
         raise HTTPException(
             status_code=402,
@@ -146,8 +148,14 @@ async def make_outbound_call(
         )
 
     from app.core.audio.sip_client import get_asterisk_sip_client
-    tenant_did = get_tenant_did(tenant_id, vendor="rpdigital") or settings.RPDIGITAL_DID_NUMBER or "+917935486072"
+    tenant_did = await asyncio.to_thread(get_tenant_did, tenant_id, "rpdigital") or settings.RPDIGITAL_DID_NUMBER or "+917935486072"
     sip_client = get_asterisk_sip_client(tenant_did)
+
+    # The number must have its own RP Digital extension: an extension can only send the DID assigned to it, so
+    # dialing out on another extension with this number as caller ID is declined (603) by RP Digital.
+    if not sip_client.can_present(tenant_did):
+        from app.core.audio.sip_client import caller_id_problem
+        raise HTTPException(status_code=409, detail=caller_id_problem(tenant_did, sip_client) + " The call was not placed.")
 
     # If Asterisk SIP client is running but actively handshaking registration, give it up to 3.5s grace window
     if sip_client.is_running and not sip_client.is_registered:
@@ -157,6 +165,7 @@ async def make_outbound_call(
                 break
 
     # 1. Primary: If RP Digital Asterisk SIP client is registered, dispatch via Asterisk WebRTC
+    rp_error = ""
     if sip_client.is_registered and sip_client.is_running:
         try:
             call_info = await sip_client.make_outbound_call(target, tenant_id=tenant_id, caller_id=tenant_did)
@@ -170,10 +179,19 @@ async def make_outbound_call(
             }
         except Exception as e:
             print(f"[Outbound] Asterisk dispatch error: {e}, checking Exotel fallback...")
+            rp_error = str(e)
 
     # 2. Exotel fallback: OFF unless explicitly enabled. RP Digital is the production carrier; silently placing the
     # call through Exotel whenever the SIP client wasn't registered hid the real problem.
     if not settings.ENABLE_EXOTEL_FALLBACK:
+        if rp_error and sip_client.is_registered:
+            # The line is up; the carrier refused this call. Say so instead of "line not available".
+            raise HTTPException(
+                status_code=502,
+                detail=(f"RP Digital refused the call: {rp_error}. The line is registered, so this is decided on "
+                        "RP Digital's side (outbound permission, balance, caller ID or route for this number); "
+                        "the call was not placed."),
+            )
         raise HTTPException(
             status_code=503,
             detail=(f"RP Digital line is not available (SIP client registered={sip_client.is_registered}, "
@@ -181,7 +199,7 @@ async def make_outbound_call(
         )
     if settings.EXOTEL_ACCOUNT_SID and settings.EXOTEL_API_KEY and settings.EXOTEL_API_TOKEN:
         try:
-            tenant_did = get_tenant_did(tenant_id, vendor="exotel") or settings.EXOTEL_CALLER_ID
+            tenant_did = await asyncio.to_thread(get_tenant_did, tenant_id, "exotel") or settings.EXOTEL_CALLER_ID
             # Sync HTTP (up to 10s); run off the event loop so live call audio isn't stalled
             call_info = await asyncio.to_thread(trigger_exotel_outbound_call, target, tenant_id=tenant_id, caller_id=tenant_did)
             from_num = call_info.get("from") or tenant_did
@@ -212,18 +230,25 @@ async def get_active_calls(
     from app.core.session_store import DISTRIBUTED_SESSIONS
     requested = tenant_id.strip() if tenant_id and tenant_id.strip() else None
     is_admin = bool(auth.get("is_admin"))
-    target_tid = resolve_tenant_scope(auth, requested) if (requested or not is_admin) else None
+    # Admins see every live call, so filtering them to one client is allowed (resolve_tenant_scope keeps admins out
+    # of client workspace data, which a live-call list isn't)
+    target_tid = requested if is_admin else resolve_tenant_scope(auth, requested)
 
     active_list = []
     now = time.time()
     for cid, sess in list(DISTRIBUTED_SESSIONS.items()):
         if not isinstance(sess, dict):
             continue
+        # The session store also holds web chat, WhatsApp and simulator sessions, plus caller-phone alias keys
+        # the Exotel path writes for transfer lookup; none of those are live phone calls.
+        if str(cid).startswith(_NON_CALL_SESSION_PREFIXES) or _PHONE_KEY_RE.match(str(cid)):
+            continue
         state = sess.get("state")
         if state in ("COMPLETED", "FAILED", "DISCONNECTED"):
             continue
         sess_tid = sess.get("tenant_id")
-        if target_tid and sess_tid and sess_tid not in tenant_alias_ids(target_tid):
+        # A session with no tenant must not appear in every tenant's list (it would expose caller numbers)
+        if target_tid and sess_tid not in tenant_alias_ids(target_tid):
             continue
         created_at = sess.get("created_at") or now
         dur = max(0.0, round(now - created_at, 1))
@@ -254,6 +279,7 @@ async def get_recent_calls(
     is_admin = bool(auth.get("is_admin"))
     target_tid = resolve_tenant_scope(auth, requested) if (requested or not is_admin) else None
     try:
+        await db.connection(execution_options=READ_ONLY_OPTIONS)
         if target_tid:
             result = await db.execute(text("""
                 SELECT call_id, caller_number, start_time, end_time, duration, outcome_tag, transferred,
@@ -317,7 +343,7 @@ async def get_call_transcript(
             raise HTTPException(status_code=404, detail="Call record not found.")
 
         call_tid = call_row[2]
-        if not verify_tenant_access(call_tid, auth):
+        if not await asyncio.to_thread(verify_tenant_access, call_tid, auth):
             # 404 rather than 403 so call IDs of other tenants can't be confirmed
             raise HTTPException(status_code=404, detail="Call record not found.")
 

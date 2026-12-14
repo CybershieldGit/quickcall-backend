@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
-from app.core.auth import get_current_admin
+from app.core.auth import get_current_admin, require_exotel_token
 from app.api import api_router
 from app.api.v1.chat import chat_router
 from app.api.v1.simulator import simulator
@@ -92,6 +92,16 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"⚠️ Redis Semantic Cache startup warning: {e}")
 
+    # Credits ledger, Razorpay orders and password links: created if missing, so a fresh database works
+    # (init_database() is not run at startup, and call billing writes the ledger in the same transaction)
+    try:
+        from app.db.models import CreditTransaction, CreditOrder, PasswordLink
+        from app.db.session import sync_engine
+        for _model in (CreditTransaction, CreditOrder, PasswordLink):
+            await asyncio.to_thread(_model.__table__.create, bind=sync_engine, checkfirst=True)
+    except Exception as e:
+        print(f"⚠️ Credits / password link tables startup warning: {e}")
+
     # Launch continuous heartbeat task
     # CRM integration: queue table + dial worker (places CRM-requested calls over RP Digital)
     try:
@@ -102,6 +112,14 @@ async def lifespan(app: FastAPI):
         crm_service.start_worker()
     except Exception as e:
         print(f"⚠️ CRM call worker startup warning: {e}")
+
+    # Client workflows: tables + step worker (waits, follow-ups, resumes after AI calls)
+    try:
+        from app.services.workflows import engine as workflow_engine
+        await asyncio.to_thread(workflow_engine.ensure_tables)
+        workflow_engine.start_worker()
+    except Exception as e:
+        print(f"⚠️ Workflow worker startup warning: {e}")
 
     keepalive_task = None
     try:
@@ -115,7 +133,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"⚠️ Multi-SIP client startup error: {e}")
 
-    if settings.TTS_ENGINE.lower() in ("edge-tts", "edgetts", "microsoft"):
+    if settings.TTS_ENGINE.lower() == "cartesia":
+        tts_voice = f"{settings.CARTESIA_MODEL}, a counselor voice per language, Edge-TTS fallback"
+    elif settings.TTS_ENGINE.lower() in ("edge-tts", "edgetts", "microsoft"):
         tts_voice = f"{settings.EDGE_TTS_VOICE_EN} / {settings.EDGE_TTS_VOICE_HI}"
     elif settings.TTS_ENGINE.lower() == "sarvam":
         tts_voice = f"{settings.SARVAM_SPEAKER} ({settings.SARVAM_MODEL})"
@@ -137,6 +157,11 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     try:
+        from app.services.workflows import engine as workflow_engine
+        workflow_engine.stop_worker()
+    except Exception:
+        pass
+    try:
         from app.services.ai.tts_engine import SARVAM_SOCKET_POOL
         await SARVAM_SOCKET_POOL.close_all()
     except Exception:
@@ -152,7 +177,11 @@ app = FastAPI(
     title=settings.PROJECT_NAME,
     description="Enterprise Multi-Tenant AI Voice Agent Platform (Exotel + Deepgram + Groq) — Whitelabel & Reseller Ready",
     version="2.2.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    # The interactive API docs list every endpoint; keep them for development only.
+    docs_url=None if settings.IS_PRODUCTION else "/docs",
+    redoc_url=None if settings.IS_PRODUCTION else "/redoc",
+    openapi_url=None if settings.IS_PRODUCTION else "/openapi.json",
 )
 
 origins = [o.strip() for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()]
@@ -173,6 +202,16 @@ else:
         allow_headers=["*"],
     )
 
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Baseline browser hardening on every response: no MIME sniffing, no framing of the dashboard by other sites
+    (clickjacking), and no full URLs (which can carry password-link tokens) leaked in the Referer header."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 # -----------------------------------------------------------------------------
@@ -236,10 +275,13 @@ app.api_route("/api/v1/simulator/preview-tts", methods=["GET", "POST"], tags=["W
 app.post("/api/v1/outbound/make-call", tags=["Outbound Calls"])(outbound.make_outbound_call)
 app.post("/api/chat", tags=["Chat Agent"])(chat_router.send_chat_message)
 app.post("/api/chat/message", tags=["Chat Agent"])(chat_router.send_chat_message)
-app.api_route("/api/v1/voicebot-connect", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"])(exotel_voice.voicebot_dynamic_connect)
-app.api_route("/voicebot-connect", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"])(exotel_voice.voicebot_dynamic_connect)
-app.api_route("/api/v1/passthru", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"])(exotel_voice.exotel_passthru)
-app.api_route("/passthru", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"])(exotel_voice.exotel_passthru)
+# Registering a handler directly skips its router's dependencies, so each alias must re-declare the
+# Exotel token guard (without it, /voicebot-connect handed out the webhook token to anyone).
+_exotel_guard = [Depends(require_exotel_token)]
+app.api_route("/api/v1/voicebot-connect", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"], dependencies=_exotel_guard)(exotel_voice.voicebot_dynamic_connect)
+app.api_route("/voicebot-connect", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"], dependencies=_exotel_guard)(exotel_voice.voicebot_dynamic_connect)
+app.api_route("/api/v1/passthru", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"], dependencies=_exotel_guard)(exotel_voice.exotel_passthru)
+app.api_route("/passthru", methods=["GET", "POST"], tags=["Exotel Voice Webhooks"], dependencies=_exotel_guard)(exotel_voice.exotel_passthru)
 
 # Direct login POST aliases for separate portal endpoints
 app.post("/tenant/login", tags=["Tenant SaaS Portal"])(tenant_portal.login_tenant)
@@ -317,11 +359,32 @@ if os.path.isdir(_static_dir):
     # Standalone pages (served before the SPA catch-all): client integrations & plan, admin features & limits
     @app.get("/portal/integrations", include_in_schema=False)
     async def integrations_page():
-        return FileResponse(os.path.join(_static_dir, "integrations.html"))
+        from fastapi.responses import HTMLResponse
+        with open(os.path.join(_static_dir, "integrations.html"), encoding="utf-8") as fh:
+            page = fh.read()
+        return HTMLResponse(page.replace("<!--QC_DASHBOARD_HEAD-->", _dashboard_head_links()))
 
-    @app.get("/admin/features", include_in_schema=False)
-    async def admin_features_page():
-        return FileResponse(os.path.join(_static_dir, "admin-features.html"))
+    def _dashboard_head_links() -> str:
+        """The dashboard's own <link> tags (fonts + hashed stylesheet), read from index.html so standalone pages keep
+        matching the dashboard even after it is rebuilt with new asset names."""
+        import re as _re
+        try:
+            with open(os.path.join(_static_dir, "index.html"), encoding="utf-8") as fh:
+                head = fh.read().split("</head>")[0]
+            return "\n".join(l for l in _re.findall(r"<link\b[^>]*>", head) if 'rel="icon"' not in l)
+        except OSError:
+            return ""
+
+    @app.get("/portal/workflows", include_in_schema=False)
+    @app.get("/workflows", include_in_schema=False)
+    @app.get("/workflows.html", include_in_schema=False)
+    async def workflows_page():
+        from fastapi.responses import HTMLResponse
+        with open(os.path.join(_static_dir, "workflows.html"), encoding="utf-8") as fh:
+            page = fh.read()
+        return HTMLResponse(page.replace("<!--QC_DASHBOARD_HEAD-->", _dashboard_head_links()))
+
+    # /admin/features is now a screen of the React admin console (served by the SPA fallback below)
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_fallback(full_path: str):
